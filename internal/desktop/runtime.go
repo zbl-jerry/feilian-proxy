@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,43 +27,24 @@ const (
 type runtimeManager struct {
 	mu        sync.Mutex
 	resources string
+	endpoint  string
 	run       func(context.Context, io.Reader, ...string) (string, error)
 }
 
 func newRuntime(resources string) *runtimeManager {
-	return &runtimeManager{resources: resources, run: dockerCommand}
+	return &runtimeManager{resources: resources}
 }
 
-func dockerCommand(ctx context.Context, in io.Reader, args ...string) (string, error) {
-	home, err := os.UserHomeDir()
+// Bind all commands in one operation, including rollback, to the same engine.
+func (m *runtimeManager) session(ctx context.Context) (*runtimeManager, error) {
+	if m.run != nil {
+		return m, nil
+	}
+	cli, err := localDocker(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	var path string
-	for _, p := range []string{"/usr/local/bin/docker", "/opt/homebrew/bin/docker", filepath.Join(home, ".orbstack/bin/docker")} {
-		if info, e := os.Stat(p); e == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
-			path = p
-			break
-		}
-	}
-	if path == "" {
-		return "", errors.New("未找到 OrbStack Docker CLI")
-	}
-	host := "unix://" + filepath.Join(home, ".orbstack/run/docker.sock")
-	cmd := exec.CommandContext(ctx, path, append([]string{"--host", host}, args...)...)
-	cmd.Env = []string{"HOME=" + home, "PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", "LANG=C"}
-	cmd.Stdin = in
-	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if e, ok := err.(*exec.ExitError); ok {
-		return "", fmt.Errorf("docker %s: %s", args[0], strings.TrimSpace(string(e.Stderr)))
-	}
-	if len(args) == 3 && args[0] == "cp" && args[2] == "-" {
-		return string(out), err // Binary tar stream, not CLI text.
-	}
-	return strings.TrimSpace(string(out)), err
+	return &runtimeManager{resources: m.resources, run: cli.run, endpoint: cli.endpoint}, nil
 }
 
 // Read only the injected file from the already verified container ID.
@@ -90,6 +70,10 @@ func (m *runtimeManager) readToken(ctx context.Context, id string) (string, erro
 }
 
 func (m *runtimeManager) inspect(ctx context.Context) (string, Ports, error) {
+	m, err := m.session(ctx)
+	if err != nil {
+		return "unavailable", Ports{}, err
+	}
 	state, ports, _, err := m.container(ctx)
 	return state, ports, err
 }
@@ -146,7 +130,11 @@ func (m *runtimeManager) ensure(ctx context.Context, kind, name string) error {
 
 // Optional prefetch also refreshes a tag that is already present locally.
 func (m *runtimeManager) pull(ctx context.Context, ref string) error {
-	_, err := m.run(ctx, nil, "pull", "--platform", "linux/arm64", "--quiet", "--", ref)
+	m, err := m.session(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = m.run(ctx, nil, "pull", "--platform", "linux/arm64", "--quiet", "--", ref)
 	return err
 }
 
@@ -212,6 +200,10 @@ type LocalImage string
 func (m *runtimeManager) change(ctx context.Context, action string, source installSource, token string, p Ports) (retErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m, err := m.session(ctx)
+	if err != nil {
+		return err
+	}
 	state, actual, old, err := m.container(ctx)
 	if err != nil {
 		return err

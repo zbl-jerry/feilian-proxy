@@ -26,6 +26,7 @@ type Backend struct {
 	diagnostics []string
 	client      *api.Client
 	containerID string
+	endpoint    string
 	port        int
 }
 
@@ -87,9 +88,15 @@ func (b *Backend) inspect(ctx context.Context) (Snapshot, *api.Client, error) {
 	if err != nil {
 		return Snapshot{Container: "unavailable"}, nil, err
 	}
-	state, actual, id, err := b.manager.container(ctx)
 	p := cfg.Ports
-	s := Snapshot{Container: state, Ports: p, Image: cfg.Image}
+	s := Snapshot{Container: "unavailable", Ports: p, Image: cfg.Image}
+	manager, err := b.manager.session(ctx)
+	if err != nil {
+		return s, nil, err
+	}
+	state, actual, id, err := manager.container(ctx)
+	s.Container = state
+	s.DockerEndpoint = manager.endpoint
 	if err != nil {
 		return s, nil, err
 	}
@@ -102,16 +109,18 @@ func (b *Backend) inspect(ctx context.Context) (Snapshot, *api.Client, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s.Diagnostics = append([]string(nil), b.diagnostics...)
-	if b.client == nil || b.port != p.Admin || b.containerID != id {
-		token, err := b.manager.readToken(ctx, id)
+	if b.client == nil || b.port != p.Admin || b.containerID != id || b.endpoint != manager.endpoint {
+		token, err := manager.readToken(ctx, id)
 		if err != nil {
 			return s, nil, err
 		}
 		b.client = api.NewClient(p.Admin, token)
 		b.containerID = id
+		b.endpoint = manager.endpoint
+		b.diagnostics = nil
 		b.port = p.Admin
 	}
+	s.Diagnostics = append([]string(nil), b.diagnostics...)
 	return s, b.client, nil
 }
 
@@ -210,7 +219,9 @@ func (b *Backend) Do(ctx context.Context, action string, payload any) error {
 			return err
 		}
 		b.mu.Lock()
-		b.diagnostics = lines
+		if b.client == c {
+			b.diagnostics = lines
+		}
 		b.mu.Unlock()
 		return nil
 	case "login":

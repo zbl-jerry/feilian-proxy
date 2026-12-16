@@ -25,10 +25,10 @@ image: agent
 	cp docker/Dockerfile build/feilian-agent "$$stage/"; \
 	cp internal/corplink/LICENSE "$$stage/Corplink-headless-LICENSE"; \
 	cp "$$DEB" "$$stage/feilian.deb"; \
-	docker --host "unix://$$HOME/.orbstack/run/docker.sock" build --platform linux/arm64 --tag "$$IMAGE" "$$stage"
+	docker build --platform linux/arm64 --tag "$$IMAGE" "$$stage"
 
 test-image:
-	docker --host "unix://$$HOME/.orbstack/run/docker.sock" run --rm -i --network none \
+	docker run --rm -i --network none \
 		--pull never --platform linux/arm64 --entrypoint /bin/sh "$$IMAGE" < docker/test-image.sh
 
 cli:

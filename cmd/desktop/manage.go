@@ -43,11 +43,12 @@ func (a *application) install(upgrade bool) {
 
 func (a *application) container() {
 	ui.Column().Style(card).Children(func() {
-		ui.Text("OrbStack  /  feilian-proxy").Style(title)
+		ui.Text("Docker  /  feilian-proxy").Style(title)
+		ui.Text(func() string { return a.snapshot.Get().DockerEndpoint }).Style(muted)
 		ui.DynamicOn(func() string { return a.snapshot.Get().Container }, func(state string) {
 			switch state {
 			case "unavailable":
-				ui.Text("请先安装并启动 OrbStack，再点刷新。")
+				ui.Text("请确认已安装 Docker CLI 并启动本机 Docker 引擎，再点刷新。")
 			case "missing":
 				ui.Text("确认端口后，可使用下方 Docker 镜像，或从官方安装包构建。")
 				ui.Button("导入 .deb 并安装").Disabled(a.busy).OnClick(func() { a.install(false) })

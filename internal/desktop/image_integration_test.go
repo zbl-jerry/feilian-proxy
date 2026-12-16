@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,13 +18,17 @@ import (
 
 // Exercise the real install/upgrade path with private test names and an
 // isolated network. Do not reuse any desktop resources.
-func TestLocalImageOrbStack(t *testing.T) {
+func TestLocalImageDocker(t *testing.T) {
 	ref := os.Getenv("FEILIAN_TEST_IMAGE")
 	if ref == "" {
 		t.Skip("set FEILIAN_TEST_IMAGE to a trusted pre-built image")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
+	cli, err := localDocker(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := simulatedBackend(t)
 	prefix := "feilian-it-" + strings.ToLower(rand.Text()[:10])
 	var ids []string
@@ -31,12 +37,12 @@ func TestLocalImageOrbStack(t *testing.T) {
 		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
 		for _, id := range ids {
-			if _, err := dockerCommand(cleanup, nil, "rm", "-f", id); err != nil {
+			if _, err := cli.run(cleanup, nil, "rm", "-f", id); err != nil {
 				t.Error(err)
 			}
 		}
 		for _, cmd := range resources {
-			if _, err := dockerCommand(cleanup, nil, cmd...); err != nil {
+			if _, err := cli.run(cleanup, nil, cmd...); err != nil {
 				t.Error(err)
 			}
 		}
@@ -58,7 +64,7 @@ func TestLocalImageOrbStack(t *testing.T) {
 				args[i] = prefix + strings.TrimPrefix(v, containerName)
 			}
 		}
-		out, err := dockerCommand(ctx, in, args...)
+		out, err := cli.run(ctx, in, args...)
 		if err != nil && args[0] == "container" {
 			err = fmt.Errorf("%s", strings.ReplaceAll(err.Error(), prefix, containerName))
 		}
@@ -142,4 +148,35 @@ func TestLocalImageOrbStack(t *testing.T) {
 		t.Fatalf("rollback state=%s, err=%v", state, err)
 	}
 	t.Log("create failure: restored the previous running test container")
+}
+
+// Exercise the fallback routes with the same trusted local daemon. A private
+// config keeps the user's CLI contexts and current engine untouched.
+func TestLocalDockerDiscovery(t *testing.T) {
+	if os.Getenv("FEILIAN_TEST_IMAGE") == "" {
+		t.Skip("set FEILIAN_TEST_IMAGE to run local Docker integration tests")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	current, err := localDocker(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	t.Setenv("DOCKER_HOST", "")
+	t.Setenv("DOCKER_CONTEXT", "")
+	path := strings.TrimPrefix(current.endpoint, "unix://")
+	standard, err := selectDocker(ctx, os.Getenv("HOME"), []string{filepath.Join(t.TempDir(), "missing.sock"), path})
+	if err != nil || !standard.explicit || standard.endpoint != current.endpoint {
+		t.Fatalf("local socket selection failed: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, current.path, "context", "create", "feilian-local-test", "--docker", "host="+current.endpoint)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONTEXT", "feilian-local-test")
+	viaCLI, err := selectDocker(ctx, os.Getenv("HOME"), nil)
+	if err != nil || viaCLI.explicit || viaCLI.endpoint != current.endpoint {
+		t.Fatalf("Docker CLI context fallback failed: %v", err)
+	}
 }

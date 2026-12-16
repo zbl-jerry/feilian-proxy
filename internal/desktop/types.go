@@ -15,12 +15,13 @@ type settings struct {
 type installSource struct{ deb, image string }
 
 type Snapshot struct {
-	Container   string
-	Image       string
-	Status      api.Status
-	Nodes       []api.Node
-	QR          []byte
-	Logs        []string
-	Diagnostics []string
-	Ports       Ports
+	DockerEndpoint string
+	Container      string
+	Image          string
+	Status         api.Status
+	Nodes          []api.Node
+	QR             []byte
+	Logs           []string
+	Diagnostics    []string
+	Ports          Ports
 }

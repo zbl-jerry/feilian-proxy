@@ -2,7 +2,7 @@ package api
 
 import "errors"
 
-const Version = "0.1.1"
+const Version = "0.1.2"
 
 var ErrLoginRequired = errors.New("请先登录飞连")
 

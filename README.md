@@ -1,6 +1,6 @@
 # Feilian Proxy · 飞连本地代理
 
-**让内网站点走飞连，其他应用沿用原来的网络。** Feilian Proxy 是一款面向 Apple Silicon Mac 的非官方菜单栏应用。飞连（Feilian / CorpLink）服务和 VPN 隧道运行在 OrbStack 容器里，本机应用可以通过 SOCKS5、HTTP 或 HTTPS CONNECT 访问内网。
+**让内网站点走飞连，其他应用沿用原来的网络。** Feilian Proxy 是一款面向 Apple Silicon Mac 的非官方菜单栏应用。飞连（Feilian / CorpLink）服务和 VPN 隧道运行在本机 Docker 容器里，应用可以通过 SOCKS5、HTTP 或 HTTPS CONNECT 访问内网。
 
 [下载 macOS 版](https://github.com/zbl-jerry/feilian-proxy/releases/latest) · [安装与连接](#安装与连接) · [按需分流](#按需分流) · [Agent 必读](#agent-必读) · [设计文档](DESIGN.md)
 
@@ -30,20 +30,24 @@
 先用 intranet.example.com 演示，告诉我如何验证内网和原有开发工具都能正常使用。
 ```
 
-1. **确认环境。** 检查 macOS 版本、CPU 架构、OrbStack 和 Docker CLI。只检查本项目的容器和端口，不枚举其他镜像或容器。先确认用户希望代理单个应用还是按域名分流。
+1. **确认环境。** 检查 macOS 版本、CPU 架构、本机 Docker 引擎和 Docker CLI。只检查本项目的容器和端口，不枚举其他镜像或容器。先确认用户希望代理单个应用还是按域名分流。
 2. **安装并交接登录。** 默认镜像可直接安装，无需手动拉取或构建。请用户自己在应用中输入公司代码、扫码并完成组织要求的验证。不要索取或转发二维码、密码、验证码、Cookie、管理令牌、证书或私钥。
 3. **只改需要的规则。** 先给出可审阅的配置片段。使用“容器管理”显示的代理端口，管理 API 端口不能代理流量。保留网关直连、个人 VPN 和兜底规则。未经用户确认，不改写配置、不重建容器、不改变系统网络设置。
 4. **分别验证两条路径。** 先用下文的单次请求测试获授权的内网站点，再检查分流工具中该域名的出口，最后确认日常开发工具仍走原线路。只报告脱敏后的结果。若需撤销，移除本次新增的分流规则和代理项，或清除单个应用的代理设置。
 
 ## 安装与连接
 
-需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
+需要 Apple Silicon Mac、macOS 13 或更新版本、Docker CLI 和本机 Docker 引擎。引擎需支持 Linux arm64 容器、`/dev/net/tun`、`NET_ADMIN` 和本机端口映射。
+
+推荐使用 OrbStack。桌面端会优先尝试连接它，若不可用则尝试标准 Docker 套接字，最后使用 Docker CLI 当前配置的本地端点。桌面端不支持远程 Docker 引擎。如果同时运行多个引擎，可在“容器管理”中查看实际连接地址。执行下文的 Docker 命令时，请确认终端连接的是同一引擎。
+
+默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
 
 ### 拖动安装桌面应用
 
 1. 从 [GitHub Releases](https://github.com/zbl-jerry/feilian-proxy/releases/latest) 下载 `Feilian-Proxy-arm64.dmg` 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，确认 DMG 校验通过。
 2. 打开 DMG，将 **Feilian Proxy.app 拖到窗口中的“应用程序”（Applications）文件夹**。如果正在升级，先从菜单栏退出旧版，复制时选择“替换”。旧版 DMG 没有此快捷方式时，可拖到访达侧边栏的“应用程序”。
-3. 复制完成后推出 DMG，启动 OrbStack，再从“应用程序”中打开 Feilian Proxy。应用图标会出现在菜单栏。
+3. 复制完成后推出 DMG，启动本机 Docker 引擎，再从“应用程序”中打开 Feilian Proxy。应用图标会出现在菜单栏。
 
 **首次启动提醒**　当前构建仅使用本地 ad hoc 签名，没有 Developer ID 签名，也未经 Apple 公证。拖动安装后，macOS 仍可能提示无法验证开发者。仅在确认来源可信、文件未被篡改后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在“系统设置 → 隐私与安全性”中选择“仍要打开”。若提示应用已损坏或会损坏电脑，请停止安装。
 
@@ -66,10 +70,10 @@
 
 ### 扫码登录排查
 
-点击“扫码登录”后若没有出现二维码，先看“登录与节点”的提示和“日志与诊断”里的 Agent 事件。包含扫码修复的 Agent 也会将脱敏事件写入容器日志。使用 OrbStack 时可运行以下命令，再点击一次“扫码登录”。
+点击“扫码登录”后若没有出现二维码，先看“登录与节点”的提示和“日志与诊断”里的 Agent 事件。包含扫码修复的 Agent 也会将脱敏事件写入容器日志。可在终端运行以下命令，再点击一次“扫码登录”。
 
 ```sh
-docker --context orbstack logs --since 5m --follow feilian-proxy
+docker logs --since 5m --follow feilian-proxy
 ```
 
 看到“请用飞连 App 扫码”表示 Agent 已生成二维码。若流程提前结束，可根据“匹配公司信息”“获取扫码凭证”等失败步骤和错误码排查。请勿分享二维码或官方服务的原始日志。
@@ -118,7 +122,7 @@ prepend-rules:
 安装前无需手动拉取。若希望提前下载，可点击“拉取镜像（可选）”，也可以在终端执行下列命令。
 
 ```sh
-docker --host "unix://$HOME/.orbstack/run/docker.sock" pull --platform linux/arm64 ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim
+docker pull --platform linux/arm64 ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim
 ```
 
 如果已有运行中的容器，拉取镜像后点击“使用镜像重建”才会切换到新版本。重建会短暂中断连接，之后可能需要重新扫码。
@@ -127,13 +131,13 @@ docker --host "unix://$HOME/.orbstack/run/docker.sock" pull --platform linux/arm
 
 团队可以由一人构建并发布 Linux arm64 镜像，其他人只需在应用中填写镜像名并安装。镜像需要包含本项目的 Agent 和官方飞连服务。共享前请确认有权分发其中的软件，建议使用团队私有仓库和固定版本标签。
 
-以下命令供发布者使用。将 `your-team` 替换为实际的 Docker Hub 命名空间，使用有推送权限的账号登录，并确保推送命令连接到构建时使用的 OrbStack。
+以下命令供发布者使用。将 `your-team` 替换为实际的 Docker Hub 命名空间，使用有推送权限的账号登录，并确保构建和推送使用同一个 Docker 引擎。
 
 ```sh
 docker login
 IMAGE=docker.io/your-team/feilian-proxy:3.3.24
 make image DEB=/path/to/feilian.deb IMAGE="$IMAGE"
-docker --host "unix://$HOME/.orbstack/run/docker.sock" push "$IMAGE"
+docker push "$IMAGE"
 ```
 
 私有仓库的使用者可先在同一台 Mac 上执行 `docker login`，使用有读取权限的账号登录。应用通过 Docker CLI 拉取镜像，镜像名中请勿填写密码或访问令牌。
@@ -184,10 +188,10 @@ make dmg        # DMG 仅含应用和“应用程序”快捷方式，挂载验�
 
 常规测试使用本地临时端口、模拟 RPC 和模拟 Docker 命令，覆盖协议转发、扫码取消、超时退避、令牌读取、持久化、安装升级回滚和原生 UI 交互。真实扫码、隧道 DNS、网络切换、设备策略和容器重建后的登录态需要在获授权的环境中验收。
 
-以下可选测试在 OrbStack 中使用临时容器、独立网络与卷，检查镜像安装、重建、管理接口、代理端口及创建失败时的回滚。本地缺少指定镜像时，Docker 会尝试下载。测试结束后清理临时资源，保留镜像。测试不会扫码登录。
+以下可选测试在本机 Docker 引擎中使用临时容器、独立网络与卷，检查镜像安装、重建、管理接口、代理端口及创建失败时的回滚。本地缺少指定镜像时，Docker 会尝试下载。测试结束后清理临时资源，保留镜像。测试不会扫码登录。
 
 ```sh
-FEILIAN_TEST_IMAGE=feilian-proxy:local-3.3.24 go test -tags integration -count=1 -v -run '^TestLocalImageOrbStack$' ./internal/desktop
+FEILIAN_TEST_IMAGE=feilian-proxy:local-3.3.24 go test -tags integration -count=1 -v -run '^TestLocal(ImageDocker|DockerDiscovery)$' ./internal/desktop
 ```
 
 协议定义和生成文件源自 corplink-headless dbc7c65，授权声明见 internal/corplink/LICENSE。从源码构建镜像时需要自行提供官方安装包。

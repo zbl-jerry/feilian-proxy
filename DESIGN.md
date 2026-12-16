@@ -1,6 +1,6 @@
 # Feilian Proxy 设计
 
-Feilian Proxy 让 Apple Silicon Mac 上的应用按需通过飞连访问获授权的网络。用户在应用或分流工具中配置本机代理。飞连服务、DNS 和隧道运行在 OrbStack 的 Linux arm64 容器里，桌面端不改写 macOS 的系统代理、路由或分流配置。安装与操作步骤见[使用说明](README.md)。
+Feilian Proxy 让 Apple Silicon Mac 上的应用按需通过飞连访问获授权的网络。用户在应用或分流工具中配置本机代理。飞连服务、DNS 和隧道运行在本机 Docker 的 Linux arm64 容器里，桌面端不改写 macOS 的系统代理、路由或分流配置。安装与操作步骤见[使用说明](README.md)。
 
 ## 分流边界
 
@@ -9,8 +9,8 @@ Feilian Proxy 让 Apple Silicon Mac 上的应用按需通过飞连访问获授�
 ## 进程和通信
 
 ```text
-macOS                                           OrbStack 容器
-菜单栏应用 ─── Docker CLI ─── OrbStack socket ── 创建、启动、停止或重建容器
+macOS                                           Docker 容器
+菜单栏应用 ─── Docker CLI ─── 本机 Docker 引擎 ── 创建、启动、停止或重建容器
 菜单栏应用 / feilianctl ── HTTP + SSE (9090) ── Go Agent ── gRPC ── 飞连服务
 本机应用 ── SOCKS5 (1080) / HTTP (8080) ─────── Agent 内置代理 ── utun ── 目标
 ```
@@ -19,7 +19,7 @@ macOS                                           OrbStack 容器
 
 | 组件 | 职责 |
 | --- | --- |
-| [桌面端](cmd/desktop) 和 [容器管理](internal/desktop) | 展示状态、接收操作，保存端口与镜像选择，调用 OrbStack 管理受管容器。 |
+| [桌面端](cmd/desktop) 和 [容器管理](internal/desktop) | 展示状态、接收操作，保存端口与镜像选择，通过 Docker CLI 管理本机容器。 |
 | [管理客户端](internal/api) 和 [命令行](cmd/feilianctl) | 通过 `/api/v1` 发送请求。桌面端收到 SSE 变更通知后重新读取状态，并定期刷新。 |
 | [Agent](internal/agent) | 守护官方服务，串行处理登录、连接和配置变更，为各客户端提供统一的状态快照。 |
 | [飞连适配器](internal/corplink) | 通过容器内的 `127.0.0.1:31055` 与官方服务通信，处理扫码、节点查询和 VPN 操作。 |
@@ -35,7 +35,9 @@ Agent 分别记录用户是否希望连接、官方服务报告的实际状态�
 
 ## 镜像与容器生命周期
 
-桌面端通过 OrbStack 的本地套接字管理名为 `feilian-proxy` 的容器。操作已有容器前会核对归属标签和本机端口映射，遇到冲突即停止。容器使用专用网络、`/dev/net/tun` 和 `NET_ADMIN` 权限。
+桌面端先尝试[推荐运行时](README.md#安装与连接)的本地套接字，再依次尝试 `/var/run/docker.sock` 和 `~/.docker/run/docker.sock`，最后使用 Docker CLI 当前配置的本地端点。代理端口和管理 API 都依赖本机回环地址，因此不支持远程 Docker 引擎。
+
+同一次管理操作及其回滚始终使用同一个引擎。桌面端仅管理名为 `feilian-proxy` 的容器，操作已有容器前会核对归属标签和本机端口映射，遇到冲突即停止。容器使用专用网络、`/dev/net/tun` 和 `NET_ADMIN` 权限。
 
 首次启动或旧版配置中缺少镜像字段时，桌面端使用 [README](README.md) 中的默认 GHCR 镜像。保存自定义镜像名只写入本机设置。用户可以直接部署，也可以提前下载镜像。手动拉取时，应用调用 `docker pull --platform linux/arm64`，由 Docker CLI 处理仓库认证。这个操作可刷新已缓存的同名标签，不使用 Agent 管理令牌，也不改变现有容器。
 
