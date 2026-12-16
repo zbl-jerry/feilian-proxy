@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -142,14 +145,14 @@ func TestHealthAndTraffic(t *testing.T) {
 	a := newApp(context.Background())
 	d := desktop.Snapshot{Container: "running", Status: api.Status{DesiredConnected: true, VPN: api.VPN{Status: "connected", Node: "演示节点"}, Login: "logged_in", Health: "healthy", BytesIn: 3 << 20, BytesOut: 1 << 20, LatencyMS: 15}, Ports: desktop.Ports{SOCKS: 1080, HTTP: 8080}}
 	a.update(d)
-	view := ui.NewTester(a.view, 820, 635)
-	if !view.HasText("上行 1.0 MiB      下行 3.0 MiB") || !view.HasText("隧道接口可用，未配置内网地址探测") {
+	view := ui.NewTester(a.view, 900, 660)
+	if !view.HasText("累计 ↑ 1.0 MiB  ↓ 3.0 MiB") || !view.HasText("隧道接口可用，未配置内网探测") {
 		t.Fatal(view.Texts())
 	}
 	d.Status.Config.CheckURL = "https://example.test"
 	a.update(d)
 	view.Frame()
-	if !view.HasText("正常  ·  15 ms") {
+	if !view.HasText("正常 · 15 ms") {
 		t.Fatal(view.Texts())
 	}
 }
@@ -276,11 +279,157 @@ func TestInvalidClashDomainNotice(t *testing.T) {
 	a := newApp(t.Context())
 	a.page.Set("代理设置")
 	a.domain.Set("*.example.com")
-	view := ui.NewTester(a.view, 820, 635)
+	view := ui.NewTester(a.view, 900, 660)
 	if err := view.Click("复制 Clash 配置"); err != nil {
 		t.Fatal(err)
 	}
 	if a.notice.Peek() != "请只填写域名后缀，例如 example.com，不要包含通配符、协议或路径" {
 		t.Fatal(a.notice.Peek())
+	}
+}
+
+func TestOverviewStateConsistency(t *testing.T) {
+	a := newApp(t.Context())
+	// Disconnected logged-in state should not show "断开 VPN" or "转发中"
+	d := desktop.Snapshot{
+		Container: "running",
+		Ports:     desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090},
+		Status: api.Status{
+			Login: "logged_in",
+			VPN:   api.VPN{Status: "disconnected"},
+		},
+	}
+	a.update(d)
+	view := ui.NewTester(a.view, 900, 660)
+	if view.HasText("断开 VPN") || view.HasText("转发中") || !view.HasText("未转发") {
+		t.Fatalf("unexpected disconnected overview: %q", view.Texts())
+	}
+
+	// Connected and healthy should show "转发中" and "断开 VPN"
+	d.Status.DesiredConnected = true
+	d.Status.Health = "healthy"
+	d.Status.VPN = api.VPN{Status: "connected", Node: "北京办公网", Mode: "split"}
+	a.update(d)
+	view.Frame()
+	if !view.HasText("转发中") || !view.HasText("断开 VPN") || !view.HasText("北京办公网 · 智能分流") {
+		t.Fatalf("unexpected connected overview: %q", view.Texts())
+	}
+
+	// Paused (connected in daemon, DesiredConnected=false) should show "代理已暂停" and "已暂停" without "断开 VPN"
+	d.Status.DesiredConnected = false
+	a.update(d)
+	view.Frame()
+	if !view.HasText("代理已暂停") || !view.HasText("已暂停") || view.HasText("断开 VPN") {
+		t.Fatalf("unexpected paused overview: %q", view.Texts())
+	}
+}
+
+func TestSoftwareUpdateViewAndQuitGuard(t *testing.T) {
+	a := newApp(t.Context())
+	a.page.Set("关于与更新")
+	a.updateInfo.Set(updateState{
+		Status:         "available",
+		CurrentVersion: "0.1.2",
+		CanSelfInstall: true,
+		Message:        "发现新版本 v0.2.0",
+		Release: &desktop.ReleaseInfo{
+			Version:   "0.2.0",
+			Name:      "v0.2.0 全新界面与自更新",
+			Notes:     "- 全面重构界面\n- 支持软件自更新",
+			AssetName: "Feilian-Proxy-arm64.dmg",
+			AssetSize: 12 << 20,
+		},
+	})
+	view := ui.NewTester(a.view, 900, 660)
+	for _, want := range []string{"新版本", "下载并安装 v0.2.0", "v0.2.0 全新界面与自更新", "安全更新机制"} {
+		if !view.HasText(want) {
+			t.Fatalf("missing %q in update view: %q", want, view.Texts())
+		}
+	}
+
+	// Quit guard must block during active update download
+	a.updateInfo.Set(updateState{Status: "downloading", Progress: 0.4})
+	ev := &mygo.QuitEvent{}
+	a.beforeQuit(ev)
+	if !ev.DefaultPrevented() {
+		t.Fatal("expected quit to be prevented during update download")
+	}
+}
+
+func TestRenderPreview(t *testing.T) {
+	outDir := os.Getenv("RENDER_PREVIEW_DIR")
+	if outDir == "" {
+		t.Skip("set RENDER_PREVIEW_DIR to export UI preview screenshots")
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	save := func(name string, a *application) {
+		t.Helper()
+		img := ui.Render(a.view, 900, 660, 2)
+		f, err := os.Create(filepath.Join(outDir, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nodes := []api.Node{
+		{ID: -1, Name: "AUTO", Mode: "split", Delay: 14},
+		{ID: 101, Name: "北京办公网", Mode: "split", Delay: 18},
+		{ID: 102, Name: "上海研发中心", Mode: "split", Delay: 36},
+		{ID: 201, Name: "北京全局出口", Mode: "full", Delay: 22},
+	}
+	connected := desktop.Snapshot{
+		DockerEndpoint: "unix:///Users/jerry/.orbstack/run/docker.sock",
+		Container:      "running",
+		Image:          desktop.DefaultImage,
+		Ports:          desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090},
+		Nodes:          nodes,
+		Diagnostics:    []string{"[OK] 容器运行正常 (Agent v0.1.2)", "[OK] 隧道接口 utun0 已就绪", "[OK] SOCKS5 127.0.0.1:1080 监听正常"},
+		Logs:           []string{"18:10:02 [agent] 服务已就绪", "18:10:05 [vpn] 已连接至 北京办公网（智能分流）", "18:11:05 [health] 隧道检测正常，延时 18 ms"},
+		Status: api.Status{
+			DesiredConnected: true, Login: "logged_in", Health: "healthy", Service: "running", Version: api.Version,
+			VPN:         api.VPN{Status: "connected", Node: "北京办公网", Mode: "split", UpSpeed: "2.4 KB/s", DownSpeed: "58.2 KB/s"},
+			Config:      api.Config{Node: nodes[0], Watchdog: true, Interval: 60},
+			LatencyMS:   18,
+			Connections: 4,
+			BytesOut:    12 << 20,
+			BytesIn:     86 << 20,
+		},
+	}
+
+	for _, tc := range []struct {
+		file string
+		page string
+		snap desktop.Snapshot
+		upd  *updateState
+	}{
+		{"01-overview-connected", "概览", connected, nil},
+		{"02-overview-setup", "概览", desktop.Snapshot{Container: "missing", Image: desktop.DefaultImage, Ports: desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090}}, nil},
+		{"03-nodes", "登录与节点", connected, nil},
+		{"04-settings", "代理设置", connected, nil},
+		{"05-container", "容器管理", connected, nil},
+		{"06-update", "关于与更新", connected, &updateState{
+			Status: "available", CurrentVersion: "0.1.2", CanSelfInstall: true,
+			Message: "发现新版本 v0.2.0",
+			Release: &desktop.ReleaseInfo{
+				Version: "0.2.0", Name: "v0.2.0 全新桌面界面与软件自更新",
+				Notes:     "- 全面重构界面视觉与信息架构\n- 统一连接与代理转发状态，消除歧义\n- 新增 GitHub Releases 校验自更新能力",
+				AssetName: "Feilian-Proxy-arm64.dmg", AssetSize: 12 << 20,
+			},
+		}},
+	} {
+		a := newApp(t.Context())
+		a.page.Set(tc.page)
+		a.domain.Set("intranet.example.com")
+		a.update(tc.snap)
+		if tc.upd != nil {
+			a.updateInfo.Set(*tc.upd)
+		}
+		save(tc.file, a)
 	}
 }

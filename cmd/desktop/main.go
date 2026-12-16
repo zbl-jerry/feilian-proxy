@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"flag"
+	"fmt"
 	"log"
 	"time"
 
@@ -18,10 +19,12 @@ import (
 type application struct {
 	ctx                      context.Context
 	backend                  *desktop.Backend
+	updater                  *desktop.Updater
 	win                      *mygo.Window
 	tray                     *mygo.Tray
 	refresh                  chan struct{}
 	snapshot                 *ui.Signal[*desktop.Snapshot]
+	updateInfo               *ui.Signal[updateState]
 	notice, problem          *ui.Signal[string]
 	company, domain          *ui.Signal[string]
 	page, mode, node, filter *ui.Signal[string]
@@ -30,11 +33,18 @@ type application struct {
 }
 
 func newApp(ctx context.Context) *application {
+	updater := desktop.NewUpdater()
 	return &application{
-		ctx:      ctx,
-		refresh:  make(chan struct{}, 1),
+		ctx:     ctx,
+		updater: updater,
+		refresh: make(chan struct{}, 1),
 		snapshot: ui.NewSignal(&desktop.Snapshot{}),
-		notice:   ui.NewSignal(""), problem: ui.NewSignal(""),
+		updateInfo: ui.NewSignal(updateState{
+			Status:         "idle",
+			CurrentVersion: api.Version,
+			CanSelfInstall: updater.CanSelfInstall(),
+		}),
+		notice: ui.NewSignal(""), problem: ui.NewSignal(""),
 		company: ui.NewSignal(""), domain: ui.NewSignal(""),
 		page: ui.NewSignal("概览"), mode: ui.NewSignal("split"),
 		node: ui.NewSignal(""), filter: ui.NewSignal(""), busy: ui.NewSignal(false),
@@ -104,8 +114,9 @@ func (a *application) update(d desktop.Snapshot) {
 	}
 	a.snapshot.Set(&d)
 	if a.tray != nil {
-		a.tray.SetToolTip("Feilian Proxy · " + headline(&d))
-		a.tray.SetTitle(headline(&d))
+		title := headline(&d)
+		a.tray.SetToolTip("Feilian Proxy · " + title)
+		a.tray.SetTitle(title)
 	}
 }
 
@@ -157,6 +168,161 @@ func (a *application) do(action string, payload any) {
 	}()
 }
 
+func (a *application) checkUpdates(silent bool) {
+	if a.updater == nil {
+		return
+	}
+	cur := a.updateInfo.Peek()
+	if cur.inProgress() {
+		return
+	}
+	if !silent {
+		a.updateInfo.Set(updateState{
+			Status:         "checking",
+			CurrentVersion: cur.CurrentVersion,
+			Release:        cur.Release,
+			CanSelfInstall: cur.CanSelfInstall,
+			Message:        "正在从 GitHub Releases 检查新版本…",
+			CheckedAt:      cur.CheckedAt,
+		})
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		defer cancel()
+		rel, newer, err := a.updater.Check(ctx)
+		if a.ctx.Err() != nil {
+			return
+		}
+		mygo.RunOnMain(func() {
+			now := time.Now()
+			if err != nil {
+				if silent {
+					return
+				}
+				a.updateInfo.Set(updateState{
+					Status:         "error",
+					CurrentVersion: a.updater.CurrentVersion,
+					CanSelfInstall: a.updater.CanSelfInstall(),
+					Message:        err.Error(),
+					CheckedAt:      now,
+				})
+				return
+			}
+			if newer {
+				a.updateInfo.Set(updateState{
+					Status:         "available",
+					CurrentVersion: a.updater.CurrentVersion,
+					Release:        rel,
+					CanSelfInstall: a.updater.CanSelfInstall(),
+					Message:        fmt.Sprintf("发现新版本 v%s", rel.Version),
+					CheckedAt:      now,
+				})
+				return
+			}
+			a.updateInfo.Set(updateState{
+				Status:         "up_to_date",
+				CurrentVersion: a.updater.CurrentVersion,
+				Release:        rel,
+				CanSelfInstall: a.updater.CanSelfInstall(),
+				Message:        "当前已是最新版本",
+				CheckedAt:      now,
+			})
+		})
+	}()
+}
+
+func (a *application) installUpdate() {
+	if a.backend == nil {
+		a.notice.Set("演示模式，不会执行软件更新")
+		return
+	}
+	cur := a.updateInfo.Peek()
+	if cur.inProgress() || cur.Release == nil {
+		return
+	}
+	if !a.confirm("下载并安装 v"+cur.Release.Version+"？", "更新过程会校验 SHA-256 并自动重启桌面端。运行中的 Docker 容器与 VPN 隧道不会中断。") {
+		return
+	}
+	rel := cur.Release
+	a.updateInfo.Set(updateState{
+		Status:         "downloading",
+		CurrentVersion: cur.CurrentVersion,
+		Release:        rel,
+		Progress:       0,
+		CanSelfInstall: cur.CanSelfInstall,
+		Message:        "正在下载更新包…",
+		CheckedAt:      cur.CheckedAt,
+	})
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
+		defer cancel()
+		err := a.updater.Install(ctx, rel, func(p desktop.UpdateProgress) {
+			if a.ctx.Err() != nil {
+				return
+			}
+			mygo.RunOnMain(func() {
+				msg := "正在下载更新包…"
+				switch p.Stage {
+				case "downloading":
+					if p.Total > 0 {
+						msg = fmt.Sprintf("正在下载更新包… %s / %s", formatBytes(p.Downloaded), formatBytes(p.Total))
+					} else if p.Downloaded > 0 {
+						msg = fmt.Sprintf("正在下载更新包… %s", formatBytes(p.Downloaded))
+					}
+				case "verifying":
+					msg = "正在校验 SHA-256 完整性…"
+				case "extracting":
+					msg = "正在解压并验证应用签名结构…"
+				case "installing":
+					msg = "正在替换应用文件…"
+				}
+				a.updateInfo.Set(updateState{
+					Status:         p.Stage,
+					CurrentVersion: a.updater.CurrentVersion,
+					Release:        rel,
+					Progress:       p.Fraction,
+					Downloaded:     p.Downloaded,
+					Total:          p.Total,
+					CanSelfInstall: a.updater.CanSelfInstall(),
+					Message:        msg,
+					CheckedAt:      cur.CheckedAt,
+				})
+			})
+		})
+		if a.ctx.Err() != nil {
+			return
+		}
+		mygo.RunOnMain(func() {
+			if err != nil {
+				a.updateInfo.Set(updateState{
+					Status:         "error",
+					CurrentVersion: a.updater.CurrentVersion,
+					Release:        rel,
+					CanSelfInstall: a.updater.CanSelfInstall(),
+					Message:        err.Error(),
+					CheckedAt:      time.Now(),
+				})
+				a.notice.Set(err.Error())
+				return
+			}
+			a.updateInfo.Set(updateState{
+				Status:         "ready",
+				CurrentVersion: a.updater.CurrentVersion,
+				Release:        rel,
+				Progress:       1,
+				CanSelfInstall: a.updater.CanSelfInstall(),
+				Message:        fmt.Sprintf("已安装 v%s，正在重新启动…", rel.Version),
+				CheckedAt:      time.Now(),
+			})
+			if err := a.updater.ScheduleRelaunch(); err != nil {
+				a.notice.Set("更新已完成，请手动重新打开应用")
+				return
+			}
+			time.AfterFunc(400*time.Millisecond, func() { mygo.RunOnMain(mygo.App.Quit) })
+		})
+	}()
+}
+
 //go:embed assets/tray.png
 var trayIcon []byte
 
@@ -164,9 +330,9 @@ var trayIcon []byte
 var sidebarIcon []byte
 
 func (a *application) beforeQuit(event *mygo.QuitEvent) {
-	if !event.SessionEnding && a.busy.Peek() {
+	if !event.SessionEnding && (a.busy.Peek() || a.updateInfo.Peek().inProgress()) {
 		event.PreventDefault()
-		a.notice.Set("操作或回滚正在进行，请完成后再退出")
+		a.notice.Set("操作或更新正在进行，请完成后再退出")
 	}
 }
 
@@ -176,7 +342,14 @@ func (a *application) ready(cancel context.CancelFunc) {
 		{Label: "打开 Feilian Proxy", Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
 		{Label: "重新连接", Click: func(*mygo.MenuItem, *mygo.Window) { show(); a.do("reconnect", nil) }},
 		{Label: "断开 VPN", Click: func(*mygo.MenuItem, *mygo.Window) { show(); a.do("disconnect", nil) }},
-		mygo.Separator(), {Label: "退出 · 保留容器运行", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+		mygo.Separator(),
+		{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.page.Set("关于与更新")
+			show()
+			a.checkUpdates(false)
+		}},
+		mygo.Separator(),
+		{Label: "退出 · 保留容器运行", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
 	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon, IconIsTemplate: true, Menu: menu})
 	if err != nil {
@@ -184,8 +357,9 @@ func (a *application) ready(cancel context.CancelFunc) {
 	}
 	a.tray = tray
 	a.win = mygo.NewWindow(mygo.WindowOptions{
-		Title: "Feilian Proxy", Width: 820, Height: 635, MinWidth: 765, MinHeight: 550,
-		Hidden: a.backend != nil && mygo.App.WasOpenedAtLogin(), Content: ui.View(a.view),
+		Title: "Feilian Proxy", Width: 900, Height: 660, MinWidth: 800, MinHeight: 560,
+		StateKey: "main-window",
+		Hidden:   a.backend != nil && mygo.App.WasOpenedAtLogin(), Content: ui.View(a.view),
 	})
 	quitting := false
 	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
@@ -205,11 +379,45 @@ func (a *application) ready(cancel context.CancelFunc) {
 	})
 	if a.backend != nil {
 		go a.monitor()
+		time.AfterFunc(2*time.Second, func() {
+			if a.ctx.Err() == nil {
+				mygo.RunOnMain(func() { a.checkUpdates(true) })
+			}
+		})
 		return
 	}
-	node := api.Node{Name: "示例节点", Mode: "split", Delay: 18}
-	a.update(desktop.Snapshot{Container: "running", Ports: desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090}, Nodes: []api.Node{node}, Status: api.Status{DesiredConnected: true, Login: "logged_in", Health: "healthy", Service: "running", Version: api.Version, VPN: api.VPN{Status: "connected", Node: node.Name, UpSpeed: "2 KB/s", DownSpeed: "58 KB/s"}, Config: api.Config{Node: node, Interval: 60}, LatencyMS: 18}})
-	a.notice.Set("演示模式 · 未连接容器")
+	nodes := []api.Node{
+		{ID: -1, Name: "AUTO", Mode: "split", Delay: 14},
+		{ID: 101, Name: "北京办公网", Mode: "split", Delay: 18},
+		{ID: 102, Name: "上海研发中心", Mode: "split", Delay: 36},
+		{ID: 201, Name: "北京全局出口", Mode: "full", Delay: 22},
+	}
+	a.update(desktop.Snapshot{
+		DockerEndpoint: "unix:///Users/demo/.orbstack/run/docker.sock",
+		Container:      "running",
+		Image:          desktop.DefaultImage,
+		Ports:          desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090},
+		Nodes:          nodes,
+		Logs: []string{
+			"18:10:02 [agent] 服务已就绪，监听 127.0.0.1:1080 (SOCKS5) / 127.0.0.1:8080 (HTTP)",
+			"18:10:05 [vpn] 已连接至 北京办公网（智能分流）",
+			"18:11:05 [health] 隧道接口检测正常，延时 18 ms",
+		},
+		Status: api.Status{
+			DesiredConnected: true,
+			Login:            "logged_in",
+			Health:           "healthy",
+			Service:          "running",
+			Version:          api.Version,
+			VPN:              api.VPN{Status: "connected", Node: "北京办公网", Mode: "split", UpSpeed: "2.4 KB/s", DownSpeed: "58.2 KB/s"},
+			Config:           api.Config{Node: nodes[0], Watchdog: true, Interval: 60},
+			LatencyMS:        18,
+			Connections:      4,
+			BytesOut:         12 << 20,
+			BytesIn:          86 << 20,
+		},
+	})
+	a.notice.Set("演示模式 · 未连接真实容器")
 }
 
 func main() {
@@ -226,6 +434,7 @@ func main() {
 		a.backend = desktop.New()
 	}
 	mygo.App.SetName("Feilian Proxy")
+	mygo.App.SetVersion(api.Version)
 	if !*demo && !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
