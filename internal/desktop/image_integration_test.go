@@ -125,9 +125,8 @@ func TestLocalImageOrbStack(t *testing.T) {
 		}
 		t.Logf("%s: %s, agent %s, service %s, login %s, both proxy listeners reachable", action, snap.Container, snap.Status.Version, snap.Status.Service, snap.Status.Login)
 	}
-	// A missing local image should fail at Docker create, then restore the
-	// previous container by ID. No registry lookup should occur.
-	ref = "localhost/" + prefix + ":missing"
+	// Force a create error without requesting a real image from a registry.
+	ref = "invalid image reference"
 	if err := b.Do(ctx, "image", ref); err != nil {
 		t.Fatal(err)
 	}
@@ -138,5 +137,5 @@ func TestLocalImageOrbStack(t *testing.T) {
 	if err != nil || state != "running" || len(ids) != 2 || id != ids[1] {
 		t.Fatalf("rollback state=%s, err=%v", state, err)
 	}
-	t.Log("missing image: restored the previous running test container")
+	t.Log("create failure: restored the previous running test container")
 }

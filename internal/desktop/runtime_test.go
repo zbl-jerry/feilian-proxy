@@ -57,7 +57,7 @@ func TestRuntimeOwnerAndState(t *testing.T) {
 
 func TestRuntimeInstallAndUpgrade(t *testing.T) {
 	resources := t.TempDir()
-	for _, file := range []string{"Dockerfile", "feilian-agent", "local.deb", "not-for-build"} {
+	for _, file := range []string{"Dockerfile", "feilian-agent", "Corplink-headless-LICENSE", "local.deb", "not-for-build"} {
 		if err := os.WriteFile(filepath.Join(resources, file), []byte(file), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +100,7 @@ func TestRuntimeInstallAndUpgrade(t *testing.T) {
 						}
 						files = append(files, h.Name)
 					}
-					if strings.Join(files, " ") != "Dockerfile feilian-agent feilian.deb" {
+					if strings.Join(files, " ") != "Dockerfile feilian-agent Corplink-headless-LICENSE feilian.deb" {
 						t.Fatal(files)
 					}
 					return "sha256:" + createdID, nil
@@ -109,7 +109,7 @@ func TestRuntimeInstallAndUpgrade(t *testing.T) {
 						return "", errors.New("no such " + args[0])
 					}
 				case "create":
-					for _, flag := range []string{"--name feilian-proxy ", "--network feilian-proxy-bridge", "--device /dev/net/tun", "--cap-add NET_ADMIN", "-p 127.0.0.1:1081:1080", "-p 127.0.0.1:8081:8080", "-p 127.0.0.1:9091:9090"} {
+					for _, flag := range []string{"--pull never", "--name feilian-proxy ", "--network feilian-proxy-bridge", "--device /dev/net/tun", "--cap-add NET_ADMIN", "-p 127.0.0.1:1081:1080", "-p 127.0.0.1:8081:8080", "-p 127.0.0.1:9091:9090"} {
 						if !strings.Contains(cmd, flag) {
 							t.Error("missing", flag)
 						}

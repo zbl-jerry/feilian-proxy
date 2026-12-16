@@ -101,13 +101,13 @@ func TestConnectedButPaused(t *testing.T) {
 	}
 }
 
-func TestLocalImageActions(t *testing.T) {
+func TestImageActions(t *testing.T) {
 	a := newApp(t.Context())
 	a.page.Set("容器管理")
 	d := desktop.Snapshot{Container: "missing", Image: "proxy:local", Ports: desktop.Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090}}
 	a.update(d)
 	view := ui.NewTester(a.view, 820, 635)
-	for _, label := range []string{"本地 Docker 镜像", "保存镜像", "使用镜像安装", "导入 .deb 并安装"} {
+	for _, label := range []string{"Docker 镜像", "保存镜像", "拉取镜像（可选）", "使用镜像安装", "导入 .deb 并安装"} {
 		if !view.HasText(label) {
 			t.Fatalf("missing %s: %q", label, view.Texts())
 		}
@@ -115,7 +115,7 @@ func TestLocalImageActions(t *testing.T) {
 	d.Container = "running"
 	a.update(d)
 	view.Frame()
-	if !view.HasText("使用镜像重建") || view.HasText("使用镜像安装") {
+	if !view.HasText("拉取镜像（可选）") || !view.HasText("使用镜像重建") || view.HasText("使用镜像安装") {
 		t.Fatal(view.Texts())
 	}
 }

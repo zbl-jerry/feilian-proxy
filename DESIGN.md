@@ -37,10 +37,12 @@ Agent 分别记录用户是否希望连接、官方服务报告的实际状态�
 
 桌面端通过 OrbStack 的本地套接字管理名为 `feilian-proxy` 的容器。操作已有容器前会核对归属标签和本机端口映射，遇到冲突即停止。容器使用专用网络、`/dev/net/tun` 和 `NET_ADMIN` 权限。
 
+首次启动或旧版配置中缺少镜像字段时，桌面端使用 [README](README.md) 中的默认 GHCR 镜像。保存自定义镜像名只写入本机设置。用户可以直接部署，也可以提前下载镜像。手动拉取时，应用调用 `docker pull --platform linux/arm64`，由 Docker CLI 处理仓库认证。这个操作可刷新已缓存的同名标签，不使用 Agent 管理令牌，也不改变现有容器。
+
 | 安装来源 | 创建方式 | 成功条件 |
 | --- | --- | --- |
-| 本地镜像 | 保存名称或 ID，安装时直接交给 `docker create --pull never`。不枚举、预检或拉取镜像。 | Docker 启动成功。之后由桌面端显示 API 连接状态，接口不兼容不会触发回滚。 |
-| 官方 Linux arm64 安装包 | 仅将安装包、[Dockerfile](docker/Dockerfile) 和 Agent 送入构建上下文。也可通过 `make image` 提前构建。 | 从安装包直接安装时，启动后还需在 25 秒内通过 Agent 和官方服务的就绪检查。 |
+| Docker 镜像 | 安装或重建时将名称或 ID 交给 `docker create --pull missing --platform linux/arm64`。Docker 优先复用本地镜像，缺少时自动拉取。应用不做镜像预检。 | Docker 启动成功。之后由桌面端显示 API 连接状态，接口不兼容不会触发回滚。 |
+| 官方 Linux arm64 安装包 | 仅将安装包、[Dockerfile](docker/Dockerfile)、协议许可证和 Agent 送入构建上下文。也可通过 `make image` 提前构建。 | 从安装包直接安装时，启动后还需在 25 秒内通过 Agent 和官方服务的就绪检查。 |
 
 重建时先停止并重命名旧容器，再创建新容器、注入管理令牌并启动。成功后保留旧容器。若安装流程失败，桌面端尝试移除新容器、恢复旧名称和原先的运行状态。新旧容器共用数据卷，回滚无法撤销卷内写入，重建后也可能需要重新扫码。
 
@@ -52,6 +54,6 @@ Agent 分别记录用户是否希望连接、官方服务报告的实际状态�
 
 ## 构建与验证
 
-项目已包含构建所需的[协议定义与生成代码](internal/corplink/proto)及其[许可证](internal/corplink/LICENSE)，无需完整第三方参考仓库。官方安装包与镜像由使用者提供。
+项目已包含构建所需的[协议定义与生成代码](internal/corplink/proto)及其[许可证](internal/corplink/LICENSE)，无需完整第三方参考仓库。使用默认镜像时无需自行构建。选择本地构建时需另行提供官方安装包。
 
 在仓库根目录执行 `make test` 可运行竞态测试和两种目标平台的静态检查，`make all` 构建 macOS 应用、CLI 和 Linux Agent。这两步无需访问 Docker 或登录飞连。真实扫码、隧道 DNS 和网络切换需在获授权的环境中另行验收。

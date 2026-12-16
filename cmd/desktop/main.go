@@ -103,10 +103,14 @@ func (a *application) do(action string, payload any) {
 		return
 	}
 	a.busy.Set(true)
-	a.notice.Set("正在处理…")
+	if action == "pull" {
+		a.notice.Set("正在拉取 Linux arm64 镜像…")
+	} else {
+		a.notice.Set("正在处理…")
+	}
 	go func() {
 		timeout := 45 * time.Second
-		if action == "install" || action == "upgrade" {
+		if action == "install" || action == "upgrade" || action == "pull" {
 			timeout = 30 * time.Minute
 		}
 		ctx, cancel := context.WithTimeout(a.ctx, timeout)
@@ -119,6 +123,8 @@ func (a *application) do(action string, payload any) {
 			a.busy.Set(false)
 			if err != nil {
 				a.notice.Set(err.Error())
+			} else if action == "pull" {
+				a.notice.Set("镜像已拉取，可使用镜像安装或重建容器")
 			} else {
 				a.notice.Set("")
 			}

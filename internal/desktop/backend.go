@@ -55,13 +55,14 @@ func (b *Backend) settings() (settings, error) {
 		return settings{}, b.initErr
 	}
 	raw, err := os.ReadFile(b.config)
+	cfg := settings{Image: DefaultImage}
 	if errors.Is(err, os.ErrNotExist) {
-		return settings{Ports: Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090}}, nil
+		cfg.Ports = Ports{SOCKS: 1080, HTTP: 8080, Admin: 9090}
+		return cfg, nil
 	}
 	if err != nil {
 		return settings{}, err
 	}
-	var cfg settings
 	if json.Unmarshal(raw, &cfg) != nil || !validPorts(cfg.Ports) {
 		return settings{}, errors.New("本地端口配置无效")
 	}
@@ -158,17 +159,24 @@ func (b *Backend) Snapshot(ctx context.Context) (Snapshot, error) {
 func (b *Backend) Do(ctx context.Context, action string, payload any) error {
 	b.actions.Lock()
 	defer b.actions.Unlock()
-	if action == "ports" || action == "image" {
+	if action == "ports" || action == "image" || action == "pull" {
 		cfg, err := b.settings()
 		if err != nil {
 			return err
 		}
-		if action == "image" {
+		if action == "image" || action == "pull" {
 			ref, ok := payload.(string)
 			if !ok {
 				return errors.New("请输入镜像名称或 ID")
 			}
-			cfg.Image = strings.TrimSpace(ref)
+			ref = strings.TrimSpace(ref)
+			if action == "pull" {
+				if ref == "" || ref != cfg.Image {
+					return errors.New("请先保存要拉取的镜像名")
+				}
+				return b.manager.pull(ctx, ref)
+			}
+			cfg.Image = ref
 			return b.saveSettings(cfg)
 		}
 		state, _, err := b.manager.inspect(ctx)
@@ -197,10 +205,10 @@ func (b *Backend) Do(ctx context.Context, action string, payload any) error {
 			case LocalImage:
 				source.image = strings.TrimSpace(string(input))
 				if source.image == "" || source.image != cfg.Image {
-					return errors.New("请先保存要使用的本地镜像")
+					return errors.New("请先保存要使用的镜像")
 				}
 			default:
-				return errors.New("请选择安装包或本地镜像")
+				return errors.New("请选择安装包或 Docker 镜像")
 			}
 			state, actual, err := b.manager.inspect(ctx)
 			if err != nil {

@@ -18,11 +18,14 @@ Feilian Proxy 将飞连服务和 VPN 隧道放在 OrbStack 的 Linux 容器里�
 
 ## 安装与连接
 
-需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。请自行准备可信的本地镜像，或官方飞连 Linux arm64 3.3.24 r10013 安装包。应用不附带镜像和安装包。
+需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
 
 1. 启动 OrbStack。将 `Feilian Proxy.app` 复制到“应用程序”并打开。从源码构建可参考[本地开发](#本地开发)。当前构建采用本地 ad hoc 签名，未公证。
 2. 打开“容器管理”，检查下表中的端口。若有冲突，在安装前修改并保存。
-3. 选择一种安装方式。已有镜像时，填写本地名称或 ID，例如 `feilian-proxy:local-3.3.24`，点击“保存镜像”和“使用镜像安装”。有安装包时，点击“导入 .deb 并安装”，构建过程会下载 Ubuntu 24.04 和系统依赖。
+3. 在“容器管理”中选择一种安装方式。
+   - **默认镜像**已预填。直接点击“使用镜像安装”，Docker 会优先使用本地镜像，缺少时自动从 GitHub Container Registry（GHCR）下载。
+   - **自定义镜像**可填写其他 GHCR、Docker Hub 镜像名或本地镜像 ID。点击“保存镜像”后再安装。升级桌面应用会保留已保存的镜像设置。
+   - 使用**官方安装包**时，点击“导入 .deb 并安装”，构建过程会下载 Ubuntu 24.04 和系统依赖。
 4. 在“登录与节点”中输入公司代码，用手机飞连 App 扫码。选择节点和模式后连接。
 5. 按下文配置需要访问内网的应用或分流工具。连接成功后，未指定代理的应用仍沿用原来的网络设置。
 
@@ -61,9 +64,38 @@ prepend-rules:
 
 在“代理设置”中可配置获授权的 HTTPS 健康检查地址，留空时只检查隧道接口。默认每 60 秒检查一次，启用自动重连后，连续两次失败会触发恢复。
 
+## 使用 GitHub 容器镜像
+
+首次启动时，桌面端会使用 [GHCR 中的 Feilian Proxy 镜像](https://github.com/users/zbl-jerry/packages/container/package/feilian-proxy)。旧配置若只包含端口，也会自动使用默认镜像。已有自定义配置时，可将镜像名改为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24` 并保存。
+
+安装前无需手动拉取。若希望提前下载，可点击“拉取镜像（可选）”，也可以在终端执行下列命令。
+
+```sh
+docker --host "unix://$HOME/.orbstack/run/docker.sock" pull --platform linux/arm64 ghcr.io/zbl-jerry/feilian-proxy:3.3.24
+```
+
+如果已有运行中的容器，拉取镜像后点击“使用镜像重建”才会切换到新版本。重建会短暂中断连接，之后可能需要重新扫码。
+
+## 通过 Docker Hub 共享自定义镜像
+
+团队可以由一人构建并发布 Linux arm64 镜像，其他人只需在应用中填写镜像名并安装。镜像需要包含本项目的 Agent 和官方飞连服务。共享前请确认有权分发其中的软件，建议使用团队私有仓库和固定版本标签。
+
+以下命令供发布者使用。将 `your-team` 替换为实际的 Docker Hub 命名空间，使用有推送权限的账号登录，并确保推送命令连接到构建时使用的 OrbStack。
+
+```sh
+docker login
+IMAGE=docker.io/your-team/feilian-proxy:3.3.24
+make image DEB=/path/to/feilian.deb IMAGE="$IMAGE"
+docker --host "unix://$HOME/.orbstack/run/docker.sock" push "$IMAGE"
+```
+
+私有仓库的使用者可先在同一台 Mac 上执行 `docker login`，使用有读取权限的账号登录。应用通过 Docker CLI 拉取镜像，镜像名中请勿填写密码或访问令牌。
+
+**何时需要手动拉取？** 如果更新时换了版本标签，保存新镜像名后可直接点击“使用镜像重建”。如果仓库更新了同一标签（如 `latest`），Docker 会复用本地已有版本。此时先点击“拉取镜像（可选）”，成功后再重建即可使用新版。提前拉取期间旧容器仍可运行，能缩短重建时的连接中断时间。
+
 ## 提前构建本地镜像
 
-在仓库根目录运行以下命令。构建上下文只有 Dockerfile、Agent 和安装包。
+在仓库根目录运行以下命令。构建上下文只包含 Dockerfile、Agent、协议许可证和官方安装包。
 
 ```sh
 make image DEB=/path/to/feilian.deb IMAGE=feilian-proxy:custom
@@ -73,7 +105,7 @@ make image DEB=/path/to/feilian.deb IMAGE=feilian-proxy:custom
 
 构建后，在“容器管理”中保存对应的镜像名。保存只影响下一次安装或重建。若已有受管容器，点击“使用镜像重建”即可切换。
 
-应用将已保存的引用直接交给 OrbStack 的 `docker create --pull never`，不会列举、检查、构建或拉取所选镜像。容器创建、令牌注入或启动命令失败时，应用尝试恢复旧容器。Docker 成功启动后不再执行镜像内的就绪检查。若镜像不含兼容 Agent，即使容器启动成功，页面仍可能无法连接，且不会因 API 不兼容自动回滚。请只使用可信镜像，因为容器会获得管理令牌、数据卷和网络权限。
+使用镜像安装或重建时，应用直接调用 `docker create --pull missing`，由 Docker 决定是否下载。应用不枚举或预检镜像。重建时若下载、容器创建、令牌注入或启动失败，应用会尝试恢复旧容器。Docker 成功启动后不再执行镜像内的就绪检查。若镜像不含兼容 Agent，即使容器启动成功，页面仍可能无法连接，且不会因 API 不兼容自动回滚。请只使用可信镜像，因为容器会获得管理令牌、数据卷和网络权限。
 
 ## 生命周期和安全边界
 
@@ -104,7 +136,7 @@ make dmg        # 生成并验证 dist/Feilian-Proxy-arm64.dmg
 
 常规测试使用本地临时端口、模拟 RPC、模拟 Docker 命令与内存钥匙串，覆盖协议转发、扫码取消、超时退避、持久化、安装升级回滚和原生 UI 交互。真实扫码、隧道 DNS、网络切换、设备策略和容器重建后的登录态需要在获授权的环境中验收。
 
-以下可选测试在 OrbStack 中使用临时容器、独立网络与卷，检查本地镜像安装、重建、管理接口、代理端口及镜像缺失时的回滚。测试结束后清理临时资源，保留镜像。测试不会扫码登录。
+以下可选测试在 OrbStack 中使用临时容器、独立网络与卷，检查镜像安装、重建、管理接口、代理端口及创建失败时的回滚。本地缺少指定镜像时，Docker 会尝试下载。测试结束后清理临时资源，保留镜像。测试不会扫码登录。
 
 ```sh
 FEILIAN_TEST_IMAGE=feilian-proxy:local-3.3.24 go test -tags integration -count=1 -v -run '^TestLocalImageOrbStack$' ./internal/desktop

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -161,11 +162,17 @@ func TestBackendAgent(t *testing.T) {
 func TestLocalImageSettings(t *testing.T) {
 	b := simulatedBackend(t)
 	ctx := t.Context()
+	if s, err := b.Snapshot(ctx); err != nil || s.Image != DefaultImage || s.Image == "" {
+		t.Fatal("expected default image on first launch", s.Image, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(b.config), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(b.config, []byte(`{"SOCKS":1081,"HTTP":8081,"Admin":9091}`), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if s, err := b.Snapshot(ctx); err != nil || s.Image != DefaultImage || s.Ports != testPorts {
+		t.Fatal("legacy settings did not inherit default image", s.Image, s.Ports, err)
 	}
 	const ref = "registry.example:5000/team/proxy:arm64"
 	b.manager.run = func(context.Context, io.Reader, ...string) (string, error) {
@@ -199,12 +206,51 @@ func TestLocalImageSettings(t *testing.T) {
 	}
 }
 
+func TestExplicitImagePull(t *testing.T) {
+	ctx := t.Context()
+	b := simulatedBackend(t)
+	b.secrets = nil // A pull should not touch the management token.
+	const ref = "docker.io/example/feilian-proxy:3.3.24"
+	var calls int
+	var pullErr error
+	b.manager.run = func(_ context.Context, in io.Reader, args ...string) (string, error) {
+		calls++
+		want := []string{"pull", "--platform", "linux/arm64", "--quiet", "--", ref}
+		if in != nil || !slices.Equal(args, want) {
+			t.Fatalf("unexpected Docker call: %q", args)
+		}
+		return "", pullErr
+	}
+	if err := b.Do(ctx, "pull", ""); err == nil {
+		t.Fatal("accepted empty image")
+	}
+	if err := b.Do(ctx, "image", ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Do(ctx, "pull", "example/other:latest"); err == nil || calls != 0 {
+		t.Fatal("accessed Docker without a matching saved image")
+	}
+	if err := b.Do(ctx, "pull", ref); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+	pullErr = errors.New("pull access denied")
+	if err := b.Do(ctx, "pull", ref); !errors.Is(err, pullErr) || calls != 2 {
+		t.Fatal(err, calls)
+	}
+	if cfg, err := b.settings(); err != nil || cfg.Image != ref {
+		t.Fatal("pull failure changed saved image", cfg, err)
+	}
+}
+
 func TestConfiguredImageDeployment(t *testing.T) {
-	for _, op := range []string{"install", "upgrade"} {
-		t.Run(op, func(t *testing.T) {
+	const hub = "docker.io/example/feilian-proxy:3.3.24"
+	for _, tc := range []struct{ op, ref string }{
+		{"install", hub}, {"upgrade", hub}, {"install", "sha256:" + createdID},
+	} {
+		t.Run(tc.op+"/"+tc.ref, func(t *testing.T) {
 			ctx := t.Context()
 			b := simulatedBackend(t)
-			ref := "sha256:" + createdID
+			op, ref := tc.op, tc.ref
 			if err := b.saveSettings(settings{Ports: testPorts, Image: ref}); err != nil {
 				t.Fatal(err)
 			}
@@ -223,7 +269,8 @@ func TestConfiguredImageDeployment(t *testing.T) {
 				case "network", "volume":
 					return containerName, nil
 				case "create":
-					if args[len(args)-1] != ref || args[len(args)-2] != "--" || !strings.Contains(strings.Join(args, " "), "--pull never") {
+					cmd := strings.Join(args, " ")
+					if args[len(args)-1] != ref || args[len(args)-2] != "--" || !strings.Contains(cmd, "--pull missing") || !strings.Contains(cmd, "--platform linux/arm64") {
 						t.Fatalf("bad create: %q", args)
 					}
 					return createdID, nil
@@ -240,5 +287,32 @@ func TestConfiguredImageDeployment(t *testing.T) {
 				t.Fatal(calls)
 			}
 		})
+	}
+}
+
+func TestUpgradeRestoresContainerOnPullFailure(t *testing.T) {
+	m := newRuntime("")
+	denied := errors.New("docker create: pull access denied")
+	var changes []string
+	m.run = func(_ context.Context, _ io.Reader, args ...string) (string, error) {
+		switch args[0] {
+		case "container":
+			return oldID + " feilian-proxy running " + portData, nil
+		case "network", "volume":
+			return containerName, nil
+		case "create":
+			changes = append(changes, "create")
+			return "", denied
+		case "rename", "stop", "start":
+			changes = append(changes, strings.Join(args, " "))
+		default:
+			t.Fatalf("unexpected Docker call: %q", args)
+		}
+		return "", nil
+	}
+	err := m.change(t.Context(), "upgrade", installSource{image: "docker.io/example/proxy:private"}, "test", testPorts)
+	want := []string{"stop " + oldID, "rename " + oldID + " feilian-proxy-previous-" + oldID[:12], "create", "rename " + oldID + " feilian-proxy", "start " + oldID}
+	if !errors.Is(err, denied) || !slices.Equal(changes, want) {
+		t.Fatalf("err=%v changes=%q", err, changes)
 	}
 }

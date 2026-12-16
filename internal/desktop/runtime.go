@@ -117,6 +117,12 @@ func (m *runtimeManager) ensure(ctx context.Context, kind, name string) error {
 	return err
 }
 
+// Optional prefetch also refreshes a tag that is already present locally.
+func (m *runtimeManager) pull(ctx context.Context, ref string) error {
+	_, err := m.run(ctx, nil, "pull", "--platform", "linux/arm64", "--quiet", "--", ref)
+	return err
+}
+
 func (m *runtimeManager) build(ctx context.Context, deb string) (string, error) {
 	if !strings.EqualFold(filepath.Ext(deb), ".deb") {
 		return "", errors.New("请选择飞连 Linux arm64 .deb 文件")
@@ -128,7 +134,7 @@ func (m *runtimeManager) build(ctx context.Context, deb string) (string, error) 
 	defer os.Remove(f.Name())
 	defer f.Close()
 	tw := tar.NewWriter(f)
-	for _, name := range []string{"Dockerfile", "feilian-agent", "feilian.deb"} {
+	for _, name := range []string{"Dockerfile", "feilian-agent", "Corplink-headless-LICENSE", "feilian.deb"} {
 		path := filepath.Join(m.resources, name)
 		if name == "feilian.deb" {
 			path = deb
@@ -173,7 +179,7 @@ func addFile(tw *tar.Writer, name, path string) error {
 	return err
 }
 
-// LocalImage distinguishes an explicitly selected image reference from a .deb path.
+// LocalImage distinguishes a saved Docker reference from a .deb path.
 type LocalImage string
 
 func (m *runtimeManager) change(ctx context.Context, action string, source installSource, token string, p Ports) (retErr error) {
@@ -208,7 +214,9 @@ func (m *runtimeManager) change(ctx context.Context, action string, source insta
 		return errors.New("请检查令牌和端口设置")
 	}
 	image := source.image
+	pullPolicy := "missing"
 	if image == "" {
+		pullPolicy = "never" // The build below returns a local image ID.
 		image, err = m.build(ctx, source.deb)
 		if err != nil {
 			return err
@@ -258,7 +266,7 @@ func (m *runtimeManager) change(ctx context.Context, action string, source insta
 		}
 		renamed = true
 	}
-	id, err := m.run(ctx, nil, "create", "--pull", "never", "--name", containerName, "--hostname", "feilian-proxy-box", "--label", ownerLabel+"="+containerName,
+	id, err := m.run(ctx, nil, "create", "--pull", pullPolicy, "--platform", "linux/arm64", "--name", containerName, "--hostname", "feilian-proxy-box", "--label", ownerLabel+"="+containerName,
 		"--restart", "unless-stopped", "--network", networkName, "--device", "/dev/net/tun", "--cap-add", "NET_ADMIN",
 		"-v", "feilian-proxy-state:/var/lib/feilian-proxy", "-v", "feilian-proxy-data:/opt/apps/com.volcengine.feilian/files/data",
 		"-p", fmt.Sprintf("127.0.0.1:%d:1080", p.SOCKS), "-p", fmt.Sprintf("127.0.0.1:%d:8080", p.HTTP), "-p", fmt.Sprintf("127.0.0.1:%d:9090", p.Admin), "--", image)

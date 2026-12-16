@@ -49,7 +49,7 @@ func (a *application) container() {
 			case "unavailable":
 				ui.Text("请先安装并启动 OrbStack，再点刷新。")
 			case "missing":
-				ui.Text("确认端口后，可使用下方本地镜像，或从官方安装包构建。")
+				ui.Text("确认端口后，可使用下方 Docker 镜像，或从官方安装包构建。")
 				ui.Button("导入 .deb 并安装").Disabled(a.busy).OnClick(func() { a.install(false) })
 			case "running", "stopped":
 				ui.Row().Style(row).Children(func() {
@@ -73,12 +73,12 @@ func (a *application) container() {
 		}).Style(muted)
 	})
 	ui.Column().Style(card).Children(func() {
-		ui.Text("本地 Docker 镜像").Style(title)
-		ui.Text("输入已构建的镜像名或 ID。保存不会改变现有容器。").Style(muted)
+		ui.Text("Docker 镜像").Style(title)
+		ui.Text("保存后可直接安装或重建。Docker 优先使用本地镜像，缺少时自动拉取。").Style(muted)
 		ui.DynamicOn(func() string { return a.snapshot.Get().Image }, func(saved string) {
 			ref := ui.NewSignal(saved)
 			ui.Row().Style(row).Children(func() {
-				ui.TextInput(ref).Placeholder("feilian-proxy:local-3.3.24").Style(grow)
+				ui.TextInput(ref).Placeholder(desktop.DefaultImage).Style(grow)
 				ui.Button("保存镜像").Disabled(func() bool {
 					return a.busy.Get() || strings.TrimSpace(ref.Get()) == saved
 				}).OnClick(func() { a.do("image", ref.Peek()) })
@@ -88,17 +88,25 @@ func (a *application) container() {
 					return
 				}
 				action, label := "install", "使用镜像安装"
-				detail := "只使用可信的本地镜像。容器将获得 TUN、NET_ADMIN 和管理令牌。"
+				detail := "本地缺少镜像时 Docker 会自动拉取。请只使用可信镜像，容器将获得 TUN、NET_ADMIN 和管理令牌。"
 				if state != "missing" {
 					action, label = "upgrade", "使用镜像重建"
 					detail += " 重建会中断连接，可能需要重新扫码。"
 				}
-				ui.PrimaryButton(label).Disabled(func() bool {
+				disabled := func() bool {
 					return a.busy.Get() || saved == "" || strings.TrimSpace(ref.Get()) != saved
-				}).OnClick(func() {
-					if a.backend != nil && a.confirm(label+"？", saved+"\n"+detail) {
-						a.do(action, desktop.LocalImage(saved))
-					}
+				}
+				ui.Row().Style(row).Children(func() {
+					ui.Button("拉取镜像（可选）").Disabled(disabled).OnClick(func() {
+						if a.backend != nil && a.confirm("从镜像仓库拉取？", saved+"\n下载 Linux arm64 镜像，不会重建或停止容器。") {
+							a.do("pull", saved)
+						}
+					})
+					ui.PrimaryButton(label).Disabled(disabled).OnClick(func() {
+						if a.backend != nil && a.confirm(label+"？", saved+"\n"+detail) {
+							a.do(action, desktop.LocalImage(saved))
+						}
+					})
 				})
 			})
 		})

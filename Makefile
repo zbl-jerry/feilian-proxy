@@ -23,6 +23,7 @@ image: agent
 	test -f "$$DEB" || { echo 'Specify the local arm64 package with DEB=/path/to/feilian.deb' >&2; exit 1; }; \
 	stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
 	cp docker/Dockerfile build/feilian-agent "$$stage/"; \
+	cp internal/corplink/LICENSE "$$stage/Corplink-headless-LICENSE"; \
 	cp "$$DEB" "$$stage/feilian.deb"; \
 	docker --host "unix://$$HOME/.orbstack/run/docker.sock" build --platform linux/arm64 --tag "$$IMAGE" "$$stage"
 
