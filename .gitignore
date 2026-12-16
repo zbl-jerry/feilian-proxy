@@ -1,0 +1,15 @@
+# 构建产物与官方安装包
+/dist/
+/build/
+*.deb
+
+# 开发环境与本地配置
+.DS_Store
+/.omx/
+.idea/
+.env
+.env.*
+!.env.example
+*.log
+*.token
+rpc.conf
