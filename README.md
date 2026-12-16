@@ -18,7 +18,7 @@ Feilian Proxy 将飞连服务和 VPN 隧道放在 OrbStack 的 Linux 容器里�
 
 ## 安装与连接
 
-需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
+需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
 
 1. 启动 OrbStack。将 `Feilian Proxy.app` 复制到“应用程序”并打开。从源码构建可参考[本地开发](#本地开发)。当前构建采用本地 ad hoc 签名，未公证。
 2. 打开“容器管理”，检查下表中的端口。若有冲突，在安装前修改并保存。
@@ -66,12 +66,14 @@ prepend-rules:
 
 ## 使用 GitHub 容器镜像
 
-首次启动时，桌面端会使用 [GHCR 中的 Feilian Proxy 镜像](https://github.com/users/zbl-jerry/packages/container/package/feilian-proxy)。旧配置若只包含端口，也会自动使用默认镜像。已有自定义配置时，可将镜像名改为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24` 并保存。
+首次启动时，桌面端会使用 [GHCR 中的 Feilian Proxy 镜像](https://github.com/users/zbl-jerry/packages/container/package/feilian-proxy)。旧配置若只包含端口，也会自动使用默认镜像。已有自定义配置时，可将镜像名改为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim` 并保存。
+
+默认的 `3.3.24-slim` 镜像保留飞连后台服务和配套组件，移除了 Linux 桌面界面。已安装的容器不会随桌面应用升级自动重建。如需切换，在“容器管理”中保存新镜像名并点击“使用镜像重建”。旧版镜像 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24` 仍可用于回退。
 
 安装前无需手动拉取。若希望提前下载，可点击“拉取镜像（可选）”，也可以在终端执行下列命令。
 
 ```sh
-docker --host "unix://$HOME/.orbstack/run/docker.sock" pull --platform linux/arm64 ghcr.io/zbl-jerry/feilian-proxy:3.3.24
+docker --host "unix://$HOME/.orbstack/run/docker.sock" pull --platform linux/arm64 ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim
 ```
 
 如果已有运行中的容器，拉取镜像后点击“使用镜像重建”才会切换到新版本。重建会短暂中断连接，之后可能需要重新扫码。
@@ -99,6 +101,7 @@ docker --host "unix://$HOME/.orbstack/run/docker.sock" push "$IMAGE"
 
 ```sh
 make image DEB=/path/to/feilian.deb IMAGE=feilian-proxy:custom
+make test-image IMAGE=feilian-proxy:custom
 ```
 
 省略 `DEB` 时，`make image` 优先在仓库根目录查找 `FeiLian_Linux_arm64_v3.3.24_*.deb`，找不到时再查上一级目录。省略 `IMAGE` 时默认使用 `feilian-proxy:local-3.3.24`。
@@ -142,4 +145,4 @@ make dmg        # 生成并验证 dist/Feilian-Proxy-arm64.dmg
 FEILIAN_TEST_IMAGE=feilian-proxy:local-3.3.24 go test -tags integration -count=1 -v -run '^TestLocalImageOrbStack$' ./internal/desktop
 ```
 
-协议定义和生成文件源自 corplink-headless dbc7c65，授权声明见 internal/corplink/LICENSE。官方客户端需由使用者另行提供。
+协议定义和生成文件源自 corplink-headless dbc7c65，授权声明见 internal/corplink/LICENSE。从源码构建镜像时需要自行提供官方安装包。

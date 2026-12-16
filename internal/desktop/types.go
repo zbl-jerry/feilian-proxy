@@ -2,7 +2,7 @@ package desktop
 
 import "feilian-proxy/internal/api"
 
-const DefaultImage = "ghcr.io/zbl-jerry/feilian-proxy:3.3.24"
+const DefaultImage = "ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim"
 
 type Ports struct{ SOCKS, HTTP, Admin int }
 

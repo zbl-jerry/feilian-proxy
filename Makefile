@@ -6,7 +6,7 @@ IMAGE ?= feilian-proxy:local-3.3.24
 DEB ?= $(firstword $(wildcard FeiLian_Linux_arm64_v3.3.24_*.deb ../FeiLian_Linux_arm64_v3.3.24_*.deb))
 export IMAGE DEB
 
-.PHONY: all test agent image cli app smoke dmg
+.PHONY: all test agent image test-image cli app smoke dmg
 all: app cli
 
 test:
@@ -26,6 +26,10 @@ image: agent
 	cp internal/corplink/LICENSE "$$stage/Corplink-headless-LICENSE"; \
 	cp "$$DEB" "$$stage/feilian.deb"; \
 	docker --host "unix://$$HOME/.orbstack/run/docker.sock" build --platform linux/arm64 --tag "$$IMAGE" "$$stage"
+
+test-image:
+	docker --host "unix://$$HOME/.orbstack/run/docker.sock" run --rm -i --network none \
+		--pull never --platform linux/arm64 --entrypoint /bin/sh "$$IMAGE" < docker/test-image.sh
 
 cli:
 	mkdir -p dist
