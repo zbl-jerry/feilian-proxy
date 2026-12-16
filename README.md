@@ -1,32 +1,51 @@
-# Feilian Proxy
+# Feilian Proxy · 飞连本地代理
 
-Feilian Proxy 把飞连 VPN 变成个人 Mac 上的 **SOCKS5 和 HTTP 代理**，让你可以只把访问内网的请求交给飞连。
+**让内网站点走飞连，其他应用沿用原来的网络。** Feilian Proxy 是一款面向 Apple Silicon Mac 的非官方菜单栏应用。飞连（Feilian / CorpLink）服务和 VPN 隧道运行在 OrbStack 容器里，本机应用可以通过 SOCKS5、HTTP 或 HTTPS CONNECT 访问内网。
 
-## 为什么需要智能分流
+[下载 macOS 版](https://github.com/zbl-jerry/feilian-proxy/releases/latest) · [安装与连接](#安装与连接) · [按需分流](#按需分流) · [Agent 必读](#agent-必读) · [设计文档](DESIGN.md)
 
-在个人电脑上开启飞连全局 VPN 后，原本经个人 VPN 访问海外服务的流量也可能被飞连接管。如果你的 Claude Code、Codex 等开发工具依赖这条线路，连接飞连后就可能遇到请求超时或无法连接的问题。
+> 本项目与飞连官方无隶属关系。请只在组织允许个人设备和容器接入的环境中使用。登录、设备合规和资源访问权限仍由组织管理。若组织要求使用指定客户端，请遵循管理员的接入说明。
 
-Feilian Proxy 将飞连服务和 VPN 隧道放在 OrbStack 的 Linux 容器里。你可以在 Clash 等工具中按域名分流，让内网站点走飞连，开发工具继续沿用个人 VPN 的规则。
+## 适用场景
 
-| 访问目标 | 分流规则示例 | 网络出口 |
-| --- | --- | --- |
-| 公司内网站点 | 匹配指定的内网域名后缀 | Feilian Proxy → 飞连 VPN |
-| Claude Code、Codex | 保留已有的开发工具规则 | 个人 VPN |
-| 其他网站 | 继续匹配原有规则 | 直连或其他代理 |
+飞连全局 VPN 可能改变个人 VPN 的流量路径。如果 Claude Code、Codex 等开发工具依赖个人 VPN 访问海外服务，连接飞连后就可能出现请求超时。你可以按实际需要选择分流范围。
 
-分流由应用或代理客户端的规则决定。Feilian Proxy 不会在 macOS 上创建 TUN 接口，也不会修改系统代理、默认路由或 Clash 配置。请仅在组织允许个人设备接入的环境中使用。项目只支持 TCP，暂不支持 UDP。
+| 你想做的事 | 推荐做法 |
+| --- | --- |
+| 查内网文档，同时继续使用 Claude Code 或 Codex | 在 Clash Verge Rev 中只为内网域名添加飞连规则，保留开发工具的个人 VPN 规则和原有兜底规则。 |
+| 只让某个应用访问内网 | 在该应用中指定本机 SOCKS5 或 HTTP 代理，其他应用的网络设置保持原样。 |
+| 临时调试一个内网接口 | 给单次 `curl` 请求指定 `socks5h` 代理，让容器内的飞连 DNS 解析域名。 |
+| 合盖或切换网络后检查连接 | 从菜单栏查看连接状态，在“代理设置”开启自动恢复，必要时到“日志与诊断”运行诊断。 |
+
+**流量由应用或分流工具选择。** Feilian Proxy 不在 macOS 上创建 TUN 接口，也不修改系统代理、默认路由或 Clash 配置。容器内部的飞连服务仍需使用 TUN。代理仅支持 TCP，依赖 UDP 的应用不适用。
+
+## Agent 必读
+
+想让 AI 助手协助安装时，可以把下面这段话发给它。如果助手无法访问私有仓库，可提供 DMG 内的 `README.md`。本节中的 Agent 指协助操作的 AI 助手，容器内的 Go Agent 负责运行代理服务。
+
+```text
+请阅读 https://github.com/zbl-jerry/feilian-proxy#readme 的“Agent 必读”。
+我用的是 Apple Silicon Mac，想让指定内网域名走飞连，其他流量保留现有规则。
+请检查运行环境，指导我安装和扫码，按实际端口给出最小分流配置。
+先用 intranet.example.com 演示，告诉我如何验证内网和原有开发工具都能正常使用。
+```
+
+1. **确认环境。** 检查 macOS 版本、CPU 架构、OrbStack 和 Docker CLI。只检查本项目的容器和端口，不枚举其他镜像或容器。先确认用户希望代理单个应用还是按域名分流。
+2. **安装并交接登录。** 默认镜像可直接安装，无需手动拉取或构建。请用户自己在应用中输入公司代码、扫码并完成组织要求的验证。不要索取或转发二维码、密码、验证码、Cookie、管理令牌、证书或私钥。
+3. **只改需要的规则。** 先给出可审阅的配置片段。使用“容器管理”显示的代理端口，管理 API 端口不能代理流量。保留网关直连、个人 VPN 和兜底规则。未经用户确认，不改写配置、不重建容器、不改变系统网络设置。
+4. **分别验证两条路径。** 先用下文的单次请求测试获授权的内网站点，再检查分流工具中该域名的出口，最后确认日常开发工具仍走原线路。只报告脱敏后的结果。若需撤销，移除本次新增的分流规则和代理项，或清除单个应用的代理设置。
 
 ## 安装与连接
 
 需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
 
-1. 启动 OrbStack。将 `Feilian Proxy.app` 复制到“应用程序”并打开。从源码构建可参考[本地开发](#本地开发)。当前构建采用本地 ad hoc 签名，未公证。
+1. 启动 OrbStack，从 [GitHub Releases](https://github.com/zbl-jerry/feilian-proxy/releases/latest) 下载 `Feilian-Proxy-arm64.dmg`，打开后把 `Feilian Proxy.app` 拖入“应用程序”并启动。也可下载 `Feilian-Proxy-arm64.app.zip`，解压后安装同一个应用。发布页提供 `SHA256SUMS`。当前构建采用本地 ad hoc 签名，未经 Apple 公证。
 2. 打开“容器管理”，检查下表中的端口。若有冲突，在安装前修改并保存。
 3. 在“容器管理”中选择一种安装方式。
    - **默认镜像**已预填。直接点击“使用镜像安装”，Docker 会优先使用本地镜像，缺少时自动从 GitHub Container Registry（GHCR）下载。
    - **自定义镜像**可填写其他 GHCR、Docker Hub 镜像名或本地镜像 ID。点击“保存镜像”后再安装。升级桌面应用会保留已保存的镜像设置。
    - 使用**官方安装包**时，点击“导入 .deb 并安装”，构建过程会下载 Ubuntu 24.04 和系统依赖。
-4. 在“登录与节点”中输入公司代码，用手机飞连 App 扫码。选择节点和模式后连接。
+4. 在“登录与节点”中输入公司代码，点击“扫码登录”，用手机飞连 App 扫码确认。选择节点和模式，点击“连接节点”。
 5. 按下文配置需要访问内网的应用或分流工具。连接成功后，未指定代理的应用仍沿用原来的网络设置。
 
 | 本机默认地址 | 用途 |
@@ -60,7 +79,7 @@ prepend-rules:
 
 ### 断开和自动恢复
 
-关闭窗口会收回到菜单栏，退出桌面应用后容器仍会运行。需要停止代理转发时，点击“断开”，该选择会保留到下次主动连接。也可以在“容器管理”中停止整个容器。
+关闭窗口会收回到菜单栏，退出桌面应用后容器仍会运行。需要停止代理转发时，点击“断开 VPN”，该选择会保留到下次主动连接。也可以在“容器管理”中停止整个容器。
 
 在“代理设置”中可配置获授权的 HTTPS 健康检查地址，留空时只检查隧道接口。默认每 60 秒检查一次，启用自动重连后，连续两次失败会触发恢复。
 
@@ -146,3 +165,5 @@ FEILIAN_TEST_IMAGE=feilian-proxy:local-3.3.24 go test -tags integration -count=1
 ```
 
 协议定义和生成文件源自 corplink-headless dbc7c65，授权声明见 internal/corplink/LICENSE。从源码构建镜像时需要自行提供官方安装包。
+
+文档的项目介绍、适用场景和 AI 辅助安装部分参考了 [feilian-cli 的 README](https://github.com/huhuanming/feilian-cli/blob/master/README.md)。
