@@ -21,7 +21,7 @@
 
 ## Agent 必读
 
-想让 AI 助手协助安装时，可以把下面这段话发给它。如果助手无法访问私有仓库，可提供 DMG 内的 `README.md`。本节中的 Agent 指协助操作的 AI 助手，容器内的 Go Agent 负责运行代理服务。
+想让 AI 助手协助安装时，可以把下面这段话发给它。如果助手无法访问私有仓库，可将本节内容复制给它。本节中的 Agent 指协助操作的 AI 助手，容器内的 Go Agent 负责运行代理服务。
 
 ```text
 请阅读 https://github.com/zbl-jerry/feilian-proxy#readme 的“Agent 必读”。
@@ -39,7 +39,17 @@
 
 需要 Apple Silicon Mac、macOS 13 或更新版本、OrbStack 和 Docker CLI。默认镜像为 `ghcr.io/zbl-jerry/feilian-proxy:3.3.24-slim`，包含 Linux arm64 版 Agent 和飞连服务。使用这个镜像时无需准备安装包或在本机编译。
 
-1. 启动 OrbStack，从 [GitHub Releases](https://github.com/zbl-jerry/feilian-proxy/releases/latest) 下载 `Feilian-Proxy-arm64.dmg`，打开后把 `Feilian Proxy.app` 拖入“应用程序”并启动。也可下载 `Feilian-Proxy-arm64.app.zip`，解压后安装同一个应用。发布页提供 `SHA256SUMS`。当前构建采用本地 ad hoc 签名，未经 Apple 公证。
+### 拖动安装桌面应用
+
+1. 从 [GitHub Releases](https://github.com/zbl-jerry/feilian-proxy/releases/latest) 下载 `Feilian-Proxy-arm64.dmg` 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，确认 DMG 校验通过。
+2. 打开 DMG，将 **Feilian Proxy.app 拖到窗口中的“应用程序”（Applications）文件夹**。如果正在升级，先从菜单栏退出旧版，复制时选择“替换”。旧版 DMG 没有此快捷方式时，可拖到访达侧边栏的“应用程序”。
+3. 复制完成后推出 DMG，启动 OrbStack，再从“应用程序”中打开 Feilian Proxy。应用图标会出现在菜单栏。
+
+**首次启动提醒**　当前构建仅使用本地 ad hoc 签名，没有 Developer ID 签名，也未经 Apple 公证。拖动安装后，macOS 仍可能提示无法验证开发者。仅在确认来源可信、文件未被篡改后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在“系统设置 → 隐私与安全性”中选择“仍要打开”。若提示应用已损坏或会损坏电脑，请停止安装。
+
+### 安装容器并连接
+
+1. 点击菜单栏中的 Feilian Proxy 图标，打开主窗口。
 2. 打开“容器管理”，检查下表中的端口。若有冲突，在安装前修改并保存。
 3. 在“容器管理”中选择一种安装方式。
    - **默认镜像**已预填。直接点击“使用镜像安装”，Docker 会优先使用本地镜像，缺少时自动从 GitHub Container Registry（GHCR）下载。
@@ -53,6 +63,18 @@
 | `127.0.0.1:1080` | SOCKS5 代理，建议由代理端解析内网域名 |
 | `127.0.0.1:8080` | HTTP 正向代理和 HTTPS CONNECT |
 | `127.0.0.1:9090` | 桌面端和 CLI 使用的管理 API，需要令牌 |
+
+### 扫码登录排查
+
+点击“扫码登录”后若没有出现二维码，先看“登录与节点”的提示和“日志与诊断”里的 Agent 事件。包含扫码修复的 Agent 也会将脱敏事件写入容器日志。使用 OrbStack 时可运行以下命令，再点击一次“扫码登录”。
+
+```sh
+docker --context orbstack logs --since 5m --follow feilian-proxy
+```
+
+看到“请用飞连 App 扫码”表示 Agent 已生成二维码。若流程提前结束，可根据“匹配公司信息”“获取扫码凭证”等失败步骤和错误码排查。请勿分享二维码或官方服务的原始日志。
+
+旧版 Agent 可能只显示“登录失败或已超时”，容器日志也可能为空。升级时需使用包含修复的镜像重建容器，仅更新 macOS 应用不会替换运行中的 Agent。
 
 ## 按需分流
 
@@ -82,6 +104,10 @@ prepend-rules:
 关闭窗口会收回到菜单栏，退出桌面应用后容器仍会运行。需要停止代理转发时，点击“断开 VPN”，该选择会保留到下次主动连接。也可以在“容器管理”中停止整个容器。
 
 在“代理设置”中可配置获授权的 HTTPS 健康检查地址，留空时只检查隧道接口。默认每 60 秒检查一次，启用自动重连后，连续两次失败会触发恢复。
+
+自动恢复期间会暂停代理转发并重试。手动断开将停止自动重连。若无法保存停止设置，应用会提示重启后可能重新连接。若容器反复重启，可以在“容器管理”先停止容器，再使用兼容镜像重建。
+
+每次重新扫码都会清除旧组织的节点选择、连接意愿和内网探测地址，保留自动恢复开关和检查间隔。请在登录后重新确认节点和探测地址。同名节点可按 ID 区分。
 
 ## 使用 GitHub 容器镜像
 
@@ -133,7 +159,7 @@ make test-image IMAGE=feilian-proxy:custom
 
 - 仅检查名为 feilian-proxy 的目标容器，管理操作要求归属标签和本地端口匹配。单独创建 feilian-proxy-bridge、feilian-proxy-state、feilian-proxy-data。独立主机名 feilian-proxy-box 可能注册为新设备，请遵守企业设备策略。
 - 三个端口都只发布到宿主机 127.0.0.1。两种数据代理采用无密码本机模式，其他本机进程或能直连容器 IP 的进程可能使用它们。仅在可信的单用户环境中运行，勿开放给局域网或让不可信容器加入专用网络。
-- 管理口需要独立随机令牌，Mac 端存于钥匙串，容器端通过受限文件注入。官方 gRPC 认证数据不离开容器。进程只记录状态与错误类别，原始服务输出可能带凭据，因此不会收集或转发。日志按来源和关键词筛选，可导出。
+- 管理口使用独立随机令牌。令牌保存在受管容器内，桌面应用通过本机 Docker 读取，仅在内存中缓存。已有容器可以直接使用，重建容器时会生成新令牌。官方 gRPC 认证数据不离开容器。进程只记录状态与错误类别，原始服务输出可能带凭据，因此不会收集或转发。日志按来源和关键词筛选，可导出。
 - Agent 使用 Linux TUN 和 NET_ADMIN。厂商 3.3.24 包中部分安全组件为 x86-64，企业策略如要求不兼容的检查或额外认证，需要使用组织支持的客户端。
 - 升级会停止原受管容器，保留旧容器并使用原数据卷；启动失败时尝试恢复旧容器。卷中已被修改的内容不会自动恢复。部分飞连会话数据位于容器可写层，重建后可能需要重新扫码。不会迁移官方身份文件。
 - 容器停机可在“容器管理”执行。应用不删除卷、其他项目的容器或镜像。桌面自启动与容器重启策略独立。镜像入口为 tini，负责启动 Agent，Agent 负责守护官方服务。
@@ -146,7 +172,7 @@ make test-image IMAGE=feilian-proxy:custom
 make test       # 竞态测试及两种目标平台静态检查
 make all        # dist/Feilian Proxy.app、dist/feilianctl 和 build/feilian-agent
 make smoke      # 两秒演示窗口，不触碰 Docker 或真实账号
-make dmg        # 生成并验证 dist/Feilian-Proxy-arm64.dmg
+make dmg        # DMG 仅含应用和“应用程序”快捷方式，挂载验证后写入 dist/SHA256SUMS
 "dist/Feilian Proxy.app/Contents/MacOS/feilian-proxy" --demo
 ```
 
@@ -156,7 +182,7 @@ make dmg        # 生成并验证 dist/Feilian-Proxy-arm64.dmg
 
 ## 验证范围
 
-常规测试使用本地临时端口、模拟 RPC、模拟 Docker 命令与内存钥匙串，覆盖协议转发、扫码取消、超时退避、持久化、安装升级回滚和原生 UI 交互。真实扫码、隧道 DNS、网络切换、设备策略和容器重建后的登录态需要在获授权的环境中验收。
+常规测试使用本地临时端口、模拟 RPC 和模拟 Docker 命令，覆盖协议转发、扫码取消、超时退避、令牌读取、持久化、安装升级回滚和原生 UI 交互。真实扫码、隧道 DNS、网络切换、设备策略和容器重建后的登录态需要在获授权的环境中验收。
 
 以下可选测试在 OrbStack 中使用临时容器、独立网络与卷，检查镜像安装、重建、管理接口、代理端口及创建失败时的回滚。本地缺少指定镜像时，Docker 会尝试下载。测试结束后清理临时资源，保留镜像。测试不会扫码登录。
 

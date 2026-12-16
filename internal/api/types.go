@@ -2,7 +2,7 @@ package api
 
 import "errors"
 
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 var ErrLoginRequired = errors.New("请先登录飞连")
 
@@ -37,6 +37,7 @@ type Status struct {
 	Message          string `json:"message"`
 	Version          string `json:"version"`
 	DesiredConnected bool   `json:"desiredConnected"`
+	Recovering       bool   `json:"recovering,omitempty"`
 	LatencyMS        int64  `json:"latencyMs"`
 	Connections      int64  `json:"connections"`
 	BytesIn          int64  `json:"bytesIn"`

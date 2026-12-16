@@ -17,6 +17,27 @@ var createdID = strings.Repeat("b", 64)
 
 const portData = `{"1080/tcp":[{"HostIp":"127.0.0.1","HostPort":"1081"}],"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8081"}],"9090/tcp":[{"HostIp":"127.0.0.1","HostPort":"9091"}]}`
 
+func TestRejectInvalidContainerToken(t *testing.T) {
+	m := newRuntime("")
+	private := strings.Repeat("cd", 32)
+	for _, tc := range []struct {
+		archive string
+		err     error
+	}{
+		{private, nil},
+		{tokenArchive(t, private, 0644), nil},
+		{tokenArchive(t, private[:63], 0600), nil},
+		{tokenArchive(t, strings.Repeat("x", 64), 0600), nil},
+		{tokenArchive(t, private, 0600)[:520], nil},
+		{"", errors.New(private)},
+	} {
+		m.run = func(context.Context, io.Reader, ...string) (string, error) { return tc.archive, tc.err }
+		if got, err := m.readToken(t.Context(), oldID); got != "" || err == nil || strings.Contains(err.Error(), private) {
+			t.Fatal("accepted invalid archive or disclosed token")
+		}
+	}
+}
+
 func TestRuntimeOwnerAndState(t *testing.T) {
 	for _, tc := range []struct {
 		output, state string
@@ -155,12 +176,32 @@ func TestNoClientDuringRestart(t *testing.T) {
 	if err := b.saveSettings(settings{Ports: testPorts}); err != nil {
 		t.Fatal(err)
 	}
-	b.manager.run = func(context.Context, io.Reader, ...string) (string, error) {
-		return oldID + " feilian-proxy restarting " + portData, nil
+	state := "restarting"
+	b.manager.run = func(_ context.Context, _ io.Reader, args ...string) (string, error) {
+		switch {
+		case args[0] == "container":
+			return oldID + " feilian-proxy " + state + " " + portData, nil
+		case strings.Join(args, " ") == "stop "+oldID:
+			state = "exited"
+		default:
+			t.Fatal("unexpected command", args)
+		}
+		return "", nil
 	}
 	s, c, err := b.inspect(t.Context())
-	if err == nil || c != nil || s.Container != "unavailable" {
-		t.Fatal("must not send a bearer token to a restarting container", err)
+	if err != nil || c != nil || s.Container != "restarting" {
+		t.Fatal(s, c, err)
+	}
+	for _, action := range []string{"start", "restart", "upgrade", "diagnostics"} {
+		if err := b.Do(t.Context(), action, "local.deb"); err == nil {
+			t.Fatal(action)
+		}
+	}
+	if err := b.Do(t.Context(), "stop", nil); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := b.Snapshot(t.Context()); err != nil || s.Container != "stopped" {
+		t.Fatal(s, err)
 	}
 }
 

@@ -28,6 +28,8 @@ func headline(d *desktop.Snapshot) string {
 		return "运行环境不可用"
 	case "missing":
 		return "等待安装"
+	case "restarting":
+		return "容器正在重启"
 	case "stopped":
 		return "容器已停止"
 	case "conflict":
@@ -46,6 +48,12 @@ func headline(d *desktop.Snapshot) string {
 	case "logged_in":
 	default:
 		return "检查服务中"
+	}
+	if d.Status.Recovering {
+		if !d.Status.Config.Watchdog {
+			return "代理已暂停"
+		}
+		return "恢复中"
 	}
 	switch d.Status.VPN.Status {
 	case "connected":
@@ -72,7 +80,12 @@ func headline(d *desktop.Snapshot) string {
 func (a *application) view() {
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Style(s.Width(170), s.Height(s.Fill), s.Padding(22, 13), s.Gap(16), s.Background(s.Palette.Surface)).Children(func() {
-			ui.Text("Feilian Proxy").Style(title, s.Padding(6))
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				if icon, err := ui.DecodeBitmap(sidebarIcon); err == nil {
+					ui.Image(icon).Style(s.Width(36), s.Height(36))
+				}
+				ui.Text("Feilian Proxy").Style(title, s.FontSize(15))
+			})
 			ui.Sidebar(a.page, func() {
 				for _, name := range []string{"概览", "登录与节点", "代理设置", "日志与诊断", "容器管理"} {
 					ui.SidebarItem(name, nil, name)
@@ -219,6 +232,75 @@ func (a *application) copy(text string) {
 	a.notice.Set("已复制到剪贴板")
 }
 
+func modeName(mode string) string {
+	switch mode {
+	case "split":
+		return "智能分流"
+	case "full":
+		return "全局模式"
+	default:
+		return ""
+	}
+}
+
+func nodeKey(n api.Node) string {
+	return fmt.Sprintf("%s:%d", n.Mode, n.ID)
+}
+
+func findNode(nodes []api.Node, mode, key string) *api.Node {
+	for i, n := range nodes {
+		if n.Mode == mode && nodeKey(n) == key {
+			return &nodes[i]
+		}
+	}
+	return nil
+}
+
+func nodeLabel(nodes []api.Node, mode, key string) string {
+	selected := findNode(nodes, mode, key)
+	if selected == nil {
+		return "请选择节点"
+	}
+	for _, n := range nodes {
+		if n.Mode == mode && n.Name == selected.Name && n.ID != selected.ID {
+			return fmt.Sprintf("%s（ID %d）", selected.Name, selected.ID)
+		}
+	}
+	return selected.Name
+}
+
+type nodeControl struct {
+	label    string
+	disabled bool
+}
+
+// The selected target may be AUTO, while the daemon reports a specific
+// endpoint. Compare targets, not resolved names or changing latency samples.
+func nodeButton(st api.Status, selected *api.Node) nodeControl {
+	switch st.VPN.Status {
+	case "connecting":
+		return nodeControl{label: "正在连接…", disabled: true}
+	case "disconnecting":
+		return nodeControl{label: "正在断开…", disabled: true}
+	case "reasserting":
+		return nodeControl{label: "正在恢复…", disabled: true}
+	case "connected":
+		if selected == nil {
+			return nodeControl{}
+		}
+		target := st.Config.Node
+		if selected.Mode != target.Mode || selected.ID != target.ID {
+			return nodeControl{label: "切换节点"}
+		}
+		if !st.DesiredConnected || st.Recovering || st.Health == "unhealthy" {
+			return nodeControl{label: "重新连接"}
+		}
+		return nodeControl{}
+	default:
+		return nodeControl{label: "连接节点", disabled: selected == nil}
+	}
+}
+
 func (a *application) login() {
 	ui.Column().Style(card).Children(func() {
 		ui.Text("飞连账号").Style(title)
@@ -267,29 +349,42 @@ func (a *application) login() {
 	})
 	ui.Show(func() bool { return a.snapshot.Get().Status.Login == "logged_in" }, func() {
 		ui.Column().Style(card).Children(func() {
+			ui.Show(func() bool { return a.snapshot.Get().Status.VPN.Status == "connected" }, func() {
+				ui.Row().Style(row).Children(func() {
+					ui.Column().Style(grow, s.Gap(5)).Children(func() {
+						ui.Text(func() string {
+							d := a.snapshot.Get()
+							if mode := modeName(d.Status.VPN.Mode); mode != "" {
+								return headline(d) + " · " + mode
+							}
+							return headline(d)
+						}).Style(title, s.TextColor(s.Palette.Accent))
+						ui.Text(func() string {
+							if name := a.snapshot.Get().Status.VPN.Node; name != "" {
+								return "当前节点 · " + name
+							}
+							return "当前节点未确认"
+						})
+					})
+					a.action("断开 VPN", "disconnect")
+				})
+				ui.Divider()
+			})
 			ui.Text("选择节点").Style(title)
-			ui.SelectNamed(a.mode, []string{"split", "full"}, func(v string) string {
-				if v == "full" {
-					return "全局模式"
-				}
-				return "智能分流"
-			}).Label("模式")
-			ui.Select(a.node, func() []string {
-				var names []string
+			ui.SelectNamed(a.mode, []string{"split", "full"}, modeName).Label("模式")
+			ui.SelectNamed(a.node, func() []string {
+				var keys []string
 				for _, n := range a.snapshot.Get().Nodes {
 					if n.Mode == a.mode.Get() {
-						names = append(names, n.Name)
+						keys = append(keys, nodeKey(n))
 					}
 				}
-				return names
+				return keys
+			}, func(key string) string {
+				return nodeLabel(a.snapshot.Get().Nodes, a.mode.Get(), key)
 			}).Label("VPN 节点")
 			current := func() *api.Node {
-				for _, n := range a.snapshot.Get().Nodes {
-					if n.Mode == a.mode.Get() && n.Name == a.node.Get() {
-						return &n
-					}
-				}
-				return nil
+				return findNode(a.snapshot.Get().Nodes, a.mode.Get(), a.node.Get())
 			}
 			ui.Row().Style(row).Children(func() {
 				ui.Text(func() string {
@@ -302,10 +397,15 @@ func (a *application) login() {
 					return "请选择当前模式下的节点"
 				}).Style(muted)
 				ui.Spacer()
-				ui.PrimaryButton("连接节点").Disabled(func() bool { return a.busy.Get() || current() == nil }).OnClick(func() {
-					if n := current(); n != nil {
-						a.do("connect", *n)
+				ui.DynamicOn(func() nodeControl { return nodeButton(a.snapshot.Get().Status, current()) }, func(button nodeControl) {
+					if button.label == "" {
+						return
 					}
+					ui.PrimaryButton(button.label).Disabled(func() bool { return button.disabled || a.busy.Get() }).OnClick(func() {
+						if n := current(); n != nil {
+							a.do("connect", *n)
+						}
+					})
 				})
 			})
 		})

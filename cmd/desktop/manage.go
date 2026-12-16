@@ -51,6 +51,9 @@ func (a *application) container() {
 			case "missing":
 				ui.Text("确认端口后，可使用下方 Docker 镜像，或从官方安装包构建。")
 				ui.Button("导入 .deb 并安装").Disabled(a.busy).OnClick(func() { a.install(false) })
+			case "restarting":
+				ui.Text("容器正在重启，停止后可重建。")
+				a.action("停止容器", "stop")
 			case "running", "stopped":
 				ui.Row().Style(row).Children(func() {
 					if state == "running" {
@@ -160,6 +163,7 @@ func (a *application) settings() {
 					cfg.Interval = n
 					cfg.Watchdog = watch.Peek()
 					cfg.CheckURL = strings.TrimSpace(url.Peek())
+					cfg.Node = api.Node{} // Only a connection action chooses the target.
 					a.do("config", cfg)
 				})
 			})
@@ -170,7 +174,12 @@ func (a *application) settings() {
 		ui.Text("生成本地代理与域名分流片段。请自行核对网关直连规则。").Style(muted)
 		ui.TextInput(a.domain).Placeholder("公司域名，例如 example.com")
 		ui.Button("复制 Clash 配置").OnClick(func() {
-			a.copy(desktop.Clash(a.snapshot.Peek().Ports, strings.TrimSpace(a.domain.Peek())))
+			config, err := desktop.Clash(a.snapshot.Peek().Ports, a.domain.Peek())
+			if err != nil {
+				a.notice.Set(err.Error())
+				return
+			}
+			a.copy(config)
 		})
 	})
 }

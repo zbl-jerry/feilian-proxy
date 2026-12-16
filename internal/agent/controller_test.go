@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -64,6 +66,52 @@ func testController(t *testing.T, p *simulatedVPN) *Controller {
 	c.check = func(context.Context, string) error { return nil }
 	c.refresh(t.Context())
 	return c
+}
+
+type failedLogin struct {
+	*simulatedVPN
+	err error
+}
+
+func (p failedLogin) Login(context.Context, string, func([]byte)) error { return p.err }
+
+type loginFailure struct{}
+
+func (loginFailure) Error() string { return "private RPC details" }
+func (loginFailure) LoginMessage() string {
+	return "获取扫码凭证失败，飞连服务返回错误码 403"
+}
+
+func TestLoginFailureVisibleAndRedacted(t *testing.T) {
+	previous := log.Writer()
+	t.Cleanup(func() { log.SetOutput(previous) })
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("private RPC details"), "登录失败，请检查公司代码与服务状态"},
+		{loginFailure{}, "获取扫码凭证失败，飞连服务返回错误码 403"},
+		{context.DeadlineExceeded, "扫码登录超时，请重试"},
+	} {
+		var output strings.Builder
+		log.SetOutput(&output)
+		p := &simulatedVPN{}
+		c := testController(t, p)
+		c.provider = failedLogin{p, tc.err}
+		if err := c.Action(t.Context(), "login", "private-company"); err != nil {
+			t.Fatal(err)
+		}
+		<-c.loginDone
+		c.refresh(t.Context())
+		if s := c.Snapshot(); s.Login != "logged_out" || s.Message != tc.want {
+			t.Fatalf("lost login error after refresh: %q", s.Message)
+		}
+		for _, logs := range []string{output.String(), strings.Join(c.Logs(), "\n")} {
+			if !strings.Contains(logs, tc.want) || strings.Contains(logs, "private") || strings.Count(logs, "飞连服务已就绪") != 1 {
+				t.Fatal("unexpected login logs")
+			}
+		}
+	}
 }
 
 func TestControllerSession(t *testing.T) {

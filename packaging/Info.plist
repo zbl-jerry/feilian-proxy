@@ -3,10 +3,11 @@
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>dev.feilian.proxy</string>
 <key>CFBundleExecutable</key><string>feilian-proxy</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleName</key><string>Feilian Proxy</string>
 <key>CFBundleDisplayName</key><string>Feilian Proxy</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>

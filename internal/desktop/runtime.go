@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ const (
 	containerName = "feilian-proxy"
 	ownerLabel    = "app.feilian-proxy.owner"
 	networkName   = "feilian-proxy-bridge"
+	tokenFile     = "feilian-proxy.token"
 )
 
 type runtimeManager struct {
@@ -59,7 +61,32 @@ func dockerCommand(ctx context.Context, in io.Reader, args ...string) (string, e
 	if e, ok := err.(*exec.ExitError); ok {
 		return "", fmt.Errorf("docker %s: %s", args[0], strings.TrimSpace(string(e.Stderr)))
 	}
+	if len(args) == 3 && args[0] == "cp" && args[2] == "-" {
+		return string(out), err // Binary tar stream, not CLI text.
+	}
 	return strings.TrimSpace(string(out)), err
+}
+
+// Read only the injected file from the already verified container ID.
+// Never extract the archive to disk or expose Docker output in errors.
+func (m *runtimeManager) readToken(ctx context.Context, id string) (string, error) {
+	archive, err := m.run(ctx, nil, "cp", id+":/run/"+tokenFile, "-")
+	if err != nil {
+		return "", errors.New("无法从受管容器读取管理令牌")
+	}
+	tr := tar.NewReader(strings.NewReader(archive))
+	h, err := tr.Next()
+	if err != nil || h.Typeflag != tar.TypeReg || h.Name != tokenFile || h.Mode&0777 != 0600 || h.Size != 64 {
+		return "", errors.New("容器管理令牌文件格式或权限异常")
+	}
+	var token [64]byte
+	if _, err := io.ReadFull(tr, token[:]); err != nil {
+		return "", errors.New("容器管理令牌文件不完整")
+	}
+	if _, err := hex.DecodeString(string(token[:])); err != nil {
+		return "", errors.New("管理令牌格式无效")
+	}
+	return string(token[:]), nil
 }
 
 func (m *runtimeManager) inspect(ctx context.Context) (string, Ports, error) {
@@ -93,8 +120,8 @@ func (m *runtimeManager) container(ctx context.Context) (string, Ports, string, 
 		}
 	}
 	state := "stopped"
-	if fields[2] == "running" {
-		state = "running"
+	if fields[2] == "running" || fields[2] == "restarting" {
+		state = fields[2]
 	} else if fields[2] != "exited" && fields[2] != "created" {
 		return "unavailable", ports, "", fmt.Errorf("容器暂不可管理 (%s)", fields[2])
 	}
@@ -192,6 +219,9 @@ func (m *runtimeManager) change(ctx context.Context, action string, source insta
 	if old != "" && actual != p {
 		return errors.New("容器端口与本地配置不匹配，已取消操作")
 	}
+	if state == "restarting" && action != "stop" {
+		return errors.New("容器正在重启，请先停止容器")
+	}
 	switch action {
 	case "start", "stop", "restart":
 		if old == "" {
@@ -279,7 +309,7 @@ func (m *runtimeManager) change(ctx context.Context, action string, source insta
 	current = id
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	if err = tw.WriteHeader(&tar.Header{Name: "feilian-proxy.token", Mode: 0600, Size: int64(len(token))}); err != nil {
+	if err = tw.WriteHeader(&tar.Header{Name: tokenFile, Mode: 0600, Size: int64(len(token))}); err != nil {
 		return err
 	}
 	if _, err = io.WriteString(tw, token); err != nil {

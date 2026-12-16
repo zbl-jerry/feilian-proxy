@@ -78,13 +78,28 @@ func (c *Controller) Diagnostics(ctx context.Context) []string {
 }
 
 type flowSet struct {
-	mu      sync.Mutex
-	active  map[*flow]struct{}
-	in, out atomic.Int64
+	mu         sync.Mutex
+	generation uint64
+	active     map[*flow]struct{}
+	in, out    atomic.Int64
 }
 type flow struct {
 	net.Conn
-	set *flowSet
+	set    *flowSet
+	client net.Conn
+}
+
+// AttachClient lets a VPN stop interrupt client reads even after upstream EOF.
+func (f *flow) AttachClient(client net.Conn) {
+	f.set.mu.Lock()
+	_, active := f.set.active[f]
+	if active {
+		f.client = client
+	}
+	f.set.mu.Unlock()
+	if !active {
+		client.Close()
+	}
 }
 
 func (f *flow) Read(p []byte) (int, error) {
@@ -116,40 +131,57 @@ func (fs *flowSet) stats() (int64, int64, int64) {
 }
 func (fs *flowSet) closeAll() {
 	fs.mu.Lock()
+	fs.generation++
 	active := fs.active
 	fs.active = nil
 	fs.mu.Unlock()
 	for f := range active {
+		if f.client != nil {
+			f.client.Close()
+		}
 		f.Conn.Close()
 	}
 }
 func (c *Controller) readyLocked() bool {
 	s := &c.state
-	return s.DesiredConnected && s.VPN.Status == "connected" && s.Service == "running" && s.Login == "logged_in"
+	return c.stopping == 0 && !s.Recovering && s.DesiredConnected && s.VPN.Status == "connected" && s.Service == "running" && s.Login == "logged_in"
 }
 func (c *Controller) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return c.dialFlow(func() (net.Conn, error) {
+		return tunnelDialer.DialContext(ctx, network, addr)
+	})
+}
+
+func (c *Controller) dialFlow(dial func() (net.Conn, error)) (net.Conn, error) {
+	fs := &c.flows
 	c.mu.Lock()
-	ready := c.readyLocked()
-	c.mu.Unlock()
-	if !ready {
+	if !c.readyLocked() {
+		c.mu.Unlock()
 		return nil, errUnavailable
 	}
-	conn, err := tunnelDialer.DialContext(ctx, network, addr)
+	fs.mu.Lock()
+	generation := fs.generation
+	fs.mu.Unlock()
+	c.mu.Unlock()
+
+	conn, err := dial()
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.readyLocked() {
+	fs.mu.Lock()
+	if !c.readyLocked() || generation != fs.generation {
+		fs.mu.Unlock()
+		c.mu.Unlock()
 		conn.Close()
 		return nil, errUnavailable
 	}
-	f := &flow{Conn: conn, set: &c.flows}
-	c.flows.mu.Lock()
-	if c.flows.active == nil {
-		c.flows.active = make(map[*flow]struct{})
+	f := &flow{Conn: conn, set: fs}
+	if fs.active == nil {
+		fs.active = make(map[*flow]struct{})
 	}
-	c.flows.active[f] = struct{}{}
-	c.flows.mu.Unlock()
+	fs.active[f] = struct{}{}
+	fs.mu.Unlock()
+	c.mu.Unlock()
 	return f, nil
 }

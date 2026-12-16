@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strings"
@@ -24,8 +25,9 @@ type Provider interface {
 }
 
 type preferences struct {
-	Config  api.Config
-	Desired bool
+	Config     api.Config
+	Desired    bool
+	Recovering bool
 }
 
 type Controller struct {
@@ -35,6 +37,8 @@ type Controller struct {
 	restart                             chan struct{}
 	op                                  sync.Mutex // Serialize service mutations and the background recovery loop.
 	mu                                  sync.Mutex // Snapshot reads must not wait for the service.
+	stopping                            int        // Block forwarding before waiting for an in-flight refresh.
+	refreshCancel                       context.CancelFunc
 	state                               api.Status
 	logs                                []string
 	changed                             chan struct{}
@@ -58,7 +62,7 @@ func New(ctx context.Context, p Provider, file string) (*Controller, error) {
 		return nil, err
 	}
 	return &Controller{root: ctx, provider: p, file: file, check: probe, restart: make(chan struct{}, 1), changed: make(chan struct{}),
-		state: api.Status{Version: api.Version, Login: "unknown", Service: "starting", Health: "unknown", VPN: api.VPN{Status: "unknown"}, Config: prefs.Config, DesiredConnected: prefs.Desired}}, nil
+		state: api.Status{Version: api.Version, Login: "unknown", Service: "starting", Health: "unknown", VPN: api.VPN{Status: "unknown"}, Config: prefs.Config, DesiredConnected: prefs.Desired, Recovering: prefs.Recovering && prefs.Desired}}, nil
 }
 
 func validConfig(c api.Config) bool {
@@ -73,10 +77,14 @@ func validConfig(c api.Config) bool {
 }
 
 func (c *Controller) save(cfg api.Config, desired bool) error {
+	return c.persist(cfg, desired, false)
+}
+
+func (c *Controller) persist(cfg api.Config, desired, recovering bool) error {
 	if !validConfig(cfg) {
 		return errors.New("检查间隔须为 5–3600 秒，探测地址须为不含凭据或查询串的 HTTPS URL，或留空")
 	}
-	data, err := json.Marshal(preferences{cfg, desired})
+	data, err := json.Marshal(preferences{Config: cfg, Desired: desired, Recovering: recovering})
 	if err != nil {
 		return err
 	}
@@ -89,6 +97,7 @@ func (c *Controller) save(cfg api.Config, desired bool) error {
 	c.update("", func(s *api.Status) {
 		s.Config = cfg
 		s.DesiredConnected = desired
+		s.Recovering = recovering
 		if !desired {
 			s.Health = "unknown"
 			s.LatencyMS = 0
@@ -99,6 +108,7 @@ func (c *Controller) save(cfg api.Config, desired bool) error {
 
 func (c *Controller) notifyLocked(msg string) {
 	if msg != "" {
+		log.Print(msg)
 		c.logs = append(c.logs, time.Now().Format(time.RFC3339)+" "+msg)
 		if len(c.logs) > 300 {
 			c.logs = c.logs[1:]
@@ -141,11 +151,18 @@ func (c *Controller) startLogin(company string) error {
 	if company == "" || len(company) > 128 {
 		return errors.New("请输入公司代码")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.loginCancel != nil || c.state.Login == "logged_in" {
+	s := c.Snapshot()
+	if s.Login == "logged_in" || s.Login == "starting" || s.Login == "waiting" {
 		return errors.New("已登录或正在登录")
 	}
+	// The daemon does not expose a reliable organization identifier. Clear
+	// previous targets before it can change the active organization, even
+	// if the subsequent scan is cancelled or the agent exits mid-login.
+	if err := c.clearSession(s); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(c.root, 10*time.Minute)
 	done := make(chan struct{})
 	c.loginCancel, c.loginDone = cancel, done
@@ -170,9 +187,16 @@ func (c *Controller) startLogin(company string) error {
 		msg := "登录成功"
 		if err != nil {
 			c.state.Login = "logged_out"
-			msg = "登录失败或已超时，请检查公司代码与服务状态"
-			if errors.Is(ctx.Err(), context.Canceled) {
+			var detail interface{ LoginMessage() string }
+			switch {
+			case errors.Is(ctx.Err(), context.Canceled):
 				msg = "已取消登录"
+			case errors.As(err, &detail):
+				msg = detail.LoginMessage()
+			case errors.Is(err, context.DeadlineExceeded):
+				msg = "扫码登录超时，请重试"
+			default:
+				msg = "登录失败，请检查公司代码与服务状态"
 			}
 		}
 		c.state.Message = msg
@@ -182,9 +206,23 @@ func (c *Controller) startLogin(company string) error {
 }
 
 func (c *Controller) Action(ctx context.Context, action string, payload any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stopping := action == "disconnect" || action == "logout"
+	if stopping {
+		c.mu.Lock()
+		c.stopping++
+		if c.refreshCancel != nil {
+			c.refreshCancel()
+		}
+		c.mu.Unlock()
+		c.flows.closeAll()
+		defer func() { c.mu.Lock(); c.stopping--; c.mu.Unlock() }()
+	}
 	c.op.Lock()
 	defer c.op.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !stopping {
 		return err
 	}
 	c.mu.Lock()
@@ -210,12 +248,17 @@ func (c *Controller) Action(ctx context.Context, action string, payload any) err
 		return c.startLogin(payload.(string))
 	case "config":
 		cfg := payload.(api.Config)
-		if cfg.Node.Name == "" {
-			cfg.Node = s.Config.Node
+		target := s.Config.Node
+		if cfg.Node != (api.Node{}) && (cfg.Node.ID != target.ID || cfg.Node.Mode != target.Mode || cfg.Node.Name != target.Name) {
+			return errors.New("设置不能修改节点，请使用连接节点操作")
+		}
+		cfg.Node = target
+		if err := c.persist(cfg, s.DesiredConnected, s.Recovering); err != nil {
+			return err
 		}
 		c.nextCheck = time.Time{}
 		c.failures = 0
-		return c.save(cfg, s.DesiredConnected)
+		return nil
 	case "restart":
 		select {
 		case c.restart <- struct{}{}:
@@ -223,33 +266,7 @@ func (c *Controller) Action(ctx context.Context, action string, payload any) err
 		}
 		return nil
 	case "disconnect", "logout":
-		if err := c.save(s.Config, false); err != nil {
-			return err
-		}
-		c.reset()
-		c.flows.closeAll()
-		if s.VPN.Status != "disconnected" {
-			if err := c.disconnectAndWait(ctx); err != nil {
-				c.update("[service] 断开请求失败", func(s *api.Status) {
-					s.Message = "代理已暂停，飞连服务未确认断开，请重试"
-				})
-				return err
-			}
-		}
-		if action == "logout" {
-			if err := c.provider.Logout(ctx); err != nil {
-				return err
-			}
-		}
-		c.update("[agent] 已停止连接", func(s *api.Status) {
-			s.VPN = api.VPN{Status: "disconnected"}
-			s.Health = "unknown"
-			s.Message = ""
-			if action == "logout" {
-				s.Login = "logged_out"
-			}
-		})
-		return nil
+		return c.stop(ctx, s, action == "logout")
 	case "connect", "reconnect":
 		if s.Login != "logged_in" {
 			return api.ErrLoginRequired
@@ -261,16 +278,89 @@ func (c *Controller) Action(ctx context.Context, action string, payload any) err
 		if !validConfig(cfg) {
 			return errors.New("节点模式无效")
 		}
-		switching := s.VPN.Status != "disconnected"
-		if !switching {
+		if s.VPN.Status == "unknown" {
+			v, err := c.provider.Status(ctx)
+			if err != nil {
+				return err
+			}
+			s.VPN = v
+		}
+		if s.VPN.Status == "disconnected" {
 			if err := c.save(cfg, true); err != nil {
 				return err
 			}
+		} else if err := c.prepareSwitch(ctx, cfg.Node); err != nil {
+			c.update("[service] 切换连接失败", func(s *api.Status) {
+				s.Message = "切换失败，未能确认旧连接已断开，请重试"
+			})
+			return err
 		}
 		c.reset()
-		return c.connect(ctx, cfg.Node, switching)
+		return c.connect(ctx, cfg.Node)
 	}
 	return errors.New("不支持的操作")
+}
+
+func resetTarget(cfg api.Config) api.Config {
+	cfg.Node = api.Node{ID: -1, Name: "AUTO", Mode: "split"}
+	cfg.CheckURL = ""
+	return cfg
+}
+
+func (c *Controller) clearSession(s api.Status) error {
+	c.reset()
+	c.flows.closeAll()
+	// Even an apparently clean snapshot can follow a failed logout write.
+	return c.save(resetTarget(s.Config), false)
+}
+
+func (c *Controller) stop(ctx context.Context, s api.Status, logout bool) error {
+	c.reset()
+	cfg := s.Config
+	if logout {
+		cfg = resetTarget(cfg)
+	}
+	// Pause even when the state volume is full or read-only.
+	c.update("", func(st *api.Status) {
+		st.DesiredConnected, st.Recovering = false, false
+		st.Health, st.LatencyMS = "unknown", 0
+		st.Config = cfg
+	})
+	c.flows.closeAll()
+	var saveErr error
+	if err := c.save(cfg, false); err != nil {
+		saveErr = errors.New("代理已暂停，但无法保存停止设置，重启后可能自动连接")
+	}
+	var opErr error
+	if s.VPN.Status != "disconnected" {
+		opErr = c.disconnectAndWait(ctx)
+	}
+	msg := ""
+	if opErr != nil {
+		msg = "代理已暂停，飞连服务未确认断开，请重试"
+	} else if logout {
+		opErr = c.provider.Logout(ctx)
+		if opErr != nil {
+			msg = "已停止连接，退出登录失败，请重试"
+		}
+	}
+	if saveErr != nil {
+		if msg != "" {
+			msg += "。"
+		}
+		msg += saveErr.Error()
+	}
+	event := "[agent] 已停止连接"
+	if msg != "" {
+		event = "[agent] " + msg
+	}
+	c.update(event, func(st *api.Status) {
+		st.Message = msg
+		if logout && opErr == nil {
+			st.Login = "logged_out"
+		}
+	})
+	return errors.Join(saveErr, opErr)
 }
 
 // A switch is fail-closed, including when the process restarts between RPCs.
@@ -325,14 +415,37 @@ func (c *Controller) retry(msg string) {
 	c.update("[agent] "+msg, func(s *api.Status) { s.Message = msg })
 }
 
-func (c *Controller) connect(ctx context.Context, node api.Node, disconnect bool) error {
-	if disconnect {
-		if err := c.prepareSwitch(ctx, node); err != nil {
-			c.update("[service] 切换连接失败", func(s *api.Status) {
-				s.Message = "切换失败，未能确认旧连接已断开，请重试"
-			})
-			return err
+// Automatic recovery retains the selected target and connection intent.
+// Persist the pause across a restart until the old tunnel is confirmed down.
+func (c *Controller) recoverTunnel(ctx context.Context, cfg api.Config, disconnected bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	c.update("", func(s *api.Status) { s.Recovering = true; s.Health = "unhealthy" })
+	c.flows.closeAll()
+	if err := c.persist(cfg, true, true); err != nil {
+		c.retry("无法保存恢复状态，代理已暂停，稍后重试")
+		return
+	}
+	if !disconnected {
+		if err := c.disconnectAndWait(ctx); err != nil {
+			c.retry("未确认旧连接断开，代理已暂停，稍后重试")
+			return
 		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err := c.save(cfg, true); err != nil {
+		c.retry("无法保存恢复状态，代理已暂停，稍后重试")
+		return
+	}
+	_ = c.connect(ctx, cfg.Node)
+}
+
+func (c *Controller) connect(ctx context.Context, node api.Node) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.update("[agent] 正在连接", func(s *api.Status) {
 		s.VPN = api.VPN{Status: "connecting", Node: node.Name, Mode: node.Mode}
@@ -370,19 +483,46 @@ func (c *Controller) refresh(ctx context.Context) {
 		return
 	}
 	defer c.op.Unlock()
+	c.mu.Lock()
+	if c.stopping != 0 {
+		c.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	c.refreshCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.refreshCancel = nil
+		c.mu.Unlock()
+	}()
 	s := c.Snapshot()
 	if s.Login == "starting" || s.Login == "waiting" {
 		return
 	}
 	v, err := c.provider.Status(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		c.update("", func(s *api.Status) {
+		needsLogin := errors.Is(err, api.ErrLoginRequired)
+		msg := ""
+		if needsLogin && (s.Service != "running" || s.Login != "logged_out") {
+			msg = "[service] 飞连服务已就绪，请扫码登录"
+		} else if !needsLogin && s.Service == "running" {
+			msg = "[service] 等待飞连服务响应"
+		}
+		c.update(msg, func(s *api.Status) {
 			s.VPN = api.VPN{Status: "unknown"}
 			s.Health = "unknown"
-			if errors.Is(err, api.ErrLoginRequired) {
+			if needsLogin {
+				// Keep the last login result visible across background polls.
+				if s.Login != "logged_out" || s.Message == "" {
+					s.Message = "请扫码登录"
+				}
 				s.Login = "logged_out"
 				s.Service = "running"
-				s.Message = "请扫码登录"
 			} else {
 				s.Login = "unknown"
 				s.Service = "starting"
@@ -390,6 +530,15 @@ func (c *Controller) refresh(ctx context.Context) {
 			}
 		})
 		c.flows.closeAll()
+		if needsLogin && (s.DesiredConnected || s.Config != resetTarget(s.Config)) {
+			if err := c.clearSession(s); err != nil {
+				c.update("", func(st *api.Status) {
+					st.DesiredConnected = false
+					st.Recovering = false
+					st.Message = "登录已失效，无法保存重置后的连接设置"
+				})
+			}
+		}
 		return
 	}
 	now := time.Now()
@@ -404,13 +553,19 @@ func (c *Controller) refresh(ctx context.Context) {
 		st.VPN = v
 		st.Login = "logged_in"
 		st.Service = "running"
-		if (s.Login != "logged_in" || msg != "") && (st.DesiredConnected || v.Status == "disconnected") {
+		if !st.Recovering && (s.Login != "logged_in" || msg != "") && (st.DesiredConnected || v.Status == "disconnected") {
 			st.Message = ""
 		}
 		if v.Status != "connected" {
 			st.Health = "unknown"
 		}
 	})
+	if s.Recovering {
+		if s.DesiredConnected && s.Config.Watchdog && !now.Before(c.nextTry) {
+			c.recoverTunnel(ctx, s.Config, v.Status == "disconnected")
+		}
+		return
+	}
 	if v.Status != "connected" {
 		c.flows.closeAll()
 		if !c.connectingUntil.IsZero() && !now.Before(c.connectingUntil) {
@@ -420,12 +575,12 @@ func (c *Controller) refresh(ctx context.Context) {
 		if s.DesiredConnected && s.Config.Watchdog && now.After(c.nextTry) && c.connectingUntil.IsZero() {
 			switch v.Status {
 			case "disconnected":
-				_ = c.connect(ctx, s.Config.Node, false)
+				_ = c.connect(ctx, s.Config.Node)
 			case "connecting", "reasserting", "disconnecting":
 				if c.retries == 0 {
 					c.connectingUntil = now.Add(30 * time.Second)
 				} else {
-					_ = c.connect(ctx, s.Config.Node, true)
+					c.recoverTunnel(ctx, s.Config, false)
 				}
 			}
 		}
@@ -438,6 +593,9 @@ func (c *Controller) refresh(ctx context.Context) {
 	c.nextCheck = now.Add(time.Duration(s.Config.Interval) * time.Second)
 	start := time.Now()
 	err = c.check(ctx, s.Config.CheckURL)
+	if ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		c.failures, c.retries = 0, 0
 		c.update("", func(s *api.Status) {
@@ -451,6 +609,6 @@ func (c *Controller) refresh(ctx context.Context) {
 	msg = fmt.Sprintf("隧道或内网探测失败 %d 次", c.failures)
 	c.update("[watchdog] "+msg, func(s *api.Status) { s.Health = "unhealthy"; s.LatencyMS = 0; s.Message = msg })
 	if c.failures >= 2 && s.Config.Watchdog && now.After(c.nextTry) {
-		_ = c.connect(ctx, s.Config.Node, true)
+		c.recoverTunnel(ctx, s.Config, false)
 	}
 }

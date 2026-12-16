@@ -231,3 +231,99 @@ func TestTLSOverCONNECT(t *testing.T) {
 		t.Fatalf("TLS response %q, err=%v", body, err)
 	}
 }
+
+func TestHTTPIdentityHeaders(t *testing.T) {
+	blocked := []string{"Forwarded", "Via", "X-Real-IP", "X-Forwarded-For", "X-Forwarded-Port",
+		"X-Forwarded-Custom", "Client-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP",
+		"X-Proxy-ID", "X-BlueCoat-Via", "Proxy-Connection", "Proxy-Authorization"}
+	keep := map[string]string{"Authorization": "Bearer example", "Cookie": "key=value", "X-Application": "example"}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, key := range blocked {
+			if r.Header.Values(key) != nil {
+				t.Errorf("%s reached origin", key)
+			}
+		}
+		for key, want := range keep {
+			if r.Header.Get(key) != want {
+				t.Errorf("%s was modified", key)
+			}
+		}
+	}))
+	defer origin.Close()
+	_, web := startProxy(t, "origin.test:80", origin.Listener.Addr().String())
+	tr := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: web})}
+	defer tr.CloseIdleConnections()
+	client := http.Client{Transport: tr, Timeout: testTimeout}
+	req, err := http.NewRequest("GET", "http://origin.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range blocked {
+		req.Header.Add(key, "example")
+	}
+	for key, value := range keep {
+		req.Header.Set(key, value)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatal(res.Status)
+	}
+}
+
+type trackedUpstream struct {
+	*net.TCPConn
+	client chan net.Conn
+}
+
+func (u *trackedUpstream) AttachClient(c net.Conn) { u.client <- c }
+
+func TestRelaySessionStopAfterUpstreamEOF(t *testing.T) {
+	pair := func() (*net.TCPConn, *net.TCPConn) {
+		l := localListener(t)
+		peer := proxyConn(t, l.Addr().String())
+		conn, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return peer, conn.(*net.TCPConn)
+	}
+	user, client := pair()
+	remote, dst := pair()
+	upstream := &trackedUpstream{dst, make(chan net.Conn, 1)}
+	done := make(chan struct{})
+	go func() {
+		relay(t.Context(), client, client, upstream)
+		close(done)
+	}()
+	if err := remote.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := user.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("upstream EOF: %v", err)
+	}
+	// The client's send direction must remain usable until the VPN stops.
+	if _, err := user.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(remote, b[:]); err != nil || b[0] != 'x' {
+		t.Fatalf("client write after EOF: %q, %v", b, err)
+	}
+	select {
+	case attached := <-upstream.client:
+		attached.Close()
+		dst.Close()
+	default:
+		t.Fatal("relay client was not registered for session shutdown")
+	}
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("relay blocked on client read after session shutdown")
+	}
+}

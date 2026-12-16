@@ -15,23 +15,17 @@ import (
 	"time"
 
 	"feilian-proxy/internal/api"
-	"github.com/egoist/mygo"
 )
-
-type secretStore interface {
-	Get(string) ([]byte, error)
-	Set(string, []byte) error
-}
 
 type Backend struct {
 	manager     *runtimeManager
-	secrets     secretStore
 	config      string
 	initErr     error
 	actions     sync.Mutex
 	mu          sync.Mutex
 	diagnostics []string
 	client      *api.Client
+	containerID string
 	port        int
 }
 
@@ -40,7 +34,6 @@ func New() *Backend {
 	dir, err := os.UserConfigDir()
 	return &Backend{
 		manager: newRuntime(filepath.Join(filepath.Dir(exe), "..", "Resources")),
-		secrets: mygo.Secrets.Service("dev.feilian.proxy"),
 		config:  filepath.Join(dir, "Feilian Proxy", "ports.json"),
 		initErr: errors.Join(e, err),
 	}
@@ -89,36 +82,18 @@ func (b *Backend) saveSettings(cfg settings) error {
 	return os.Rename(f.Name(), b.config)
 }
 
-func (b *Backend) token(create bool) (string, error) {
-	const key = "admin-token"
-	data, err := b.secrets.Get(key)
-	if errors.Is(err, mygo.ErrSecretNotFound) && create {
-		var buf [32]byte
-		rand.Read(buf[:])
-		data = []byte(hex.EncodeToString(buf[:]))
-		err = b.secrets.Set(key, data)
-	}
-	if err != nil {
-		return "", fmt.Errorf("钥匙串管理令牌不可用: %w", err)
-	}
-	if raw, err := hex.DecodeString(string(data)); err != nil || len(raw) != 32 {
-		return "", errors.New("管理令牌格式无效")
-	}
-	return string(data), nil
-}
-
 func (b *Backend) inspect(ctx context.Context) (Snapshot, *api.Client, error) {
 	cfg, err := b.settings()
 	if err != nil {
 		return Snapshot{Container: "unavailable"}, nil, err
 	}
-	state, actual, err := b.manager.inspect(ctx)
+	state, actual, id, err := b.manager.container(ctx)
 	p := cfg.Ports
 	s := Snapshot{Container: state, Ports: p, Image: cfg.Image}
 	if err != nil {
 		return s, nil, err
 	}
-	if (state == "running" || state == "stopped") && actual != p {
+	if id != "" && actual != p {
 		s.Container = "conflict"
 		return s, nil, errors.New("容器端口与本地配置不匹配")
 	}
@@ -128,12 +103,13 @@ func (b *Backend) inspect(ctx context.Context) (Snapshot, *api.Client, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	s.Diagnostics = append([]string(nil), b.diagnostics...)
-	if b.client == nil || b.port != p.Admin {
-		token, err := b.token(false)
+	if b.client == nil || b.port != p.Admin || b.containerID != id {
+		token, err := b.manager.readToken(ctx, id)
 		if err != nil {
 			return s, nil, err
 		}
 		b.client = api.NewClient(p.Admin, token)
+		b.containerID = id
 		b.port = p.Admin
 	}
 	return s, b.client, nil
@@ -210,17 +186,9 @@ func (b *Backend) Do(ctx context.Context, action string, payload any) error {
 			default:
 				return errors.New("请选择安装包或 Docker 镜像")
 			}
-			state, actual, err := b.manager.inspect(ctx)
-			if err != nil {
-				return err
-			}
-			if (action == "install" && state != "missing") || (action == "upgrade" && actual != p) {
-				return errors.New("容器或端口配置冲突")
-			}
-			token, err = b.token(action == "install")
-			if err != nil {
-				return err
-			}
+			var secret [32]byte
+			rand.Read(secret[:])
+			token = hex.EncodeToString(secret[:])
 		}
 		err = b.manager.change(ctx, action, source, token, p)
 		b.mu.Lock()
@@ -296,12 +264,17 @@ func (b *Backend) Watch(ctx context.Context, changed func()) {
 	}
 }
 
-var domainPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$`)
+var domainLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-func Clash(p Ports, domain string) string {
+func Clash(p Ports, domain string) (string, error) {
 	result := fmt.Sprintf("prepend-proxies:\n  - {name: Feilian, type: socks5, server: 127.0.0.1, port: %d, udp: false}\n", p.SOCKS)
-	if domainPattern.MatchString(domain) {
+	if domain = strings.TrimSpace(domain); domain != "" {
+		for _, label := range strings.Split(domain, ".") {
+			if len(domain) > 253 || !domainLabel.MatchString(label) {
+				return "", errors.New("请只填写域名后缀，例如 example.com，不要包含通配符、协议或路径")
+			}
+		}
 		result += "prepend-rules:\n  - DOMAIN-SUFFIX," + domain + ",Feilian\n"
 	}
-	return result
+	return result, nil
 }

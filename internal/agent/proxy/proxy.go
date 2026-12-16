@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,6 +38,19 @@ func Serve(ctx context.Context, socks, web net.Listener, dial func(context.Conte
 		Transport: transport,
 		ErrorLog:  quiet,
 		Rewrite: func(req *httputil.ProxyRequest) {
+			// Strip proxy and client identity only on plaintext HTTP requests.
+			for name := range req.Out.Header {
+				key := strings.ToLower(name)
+				switch key {
+				case "forwarded", "via", "x-real-ip", "client-ip", "true-client-ip", "x-client-ip",
+					"x-cluster-client-ip", "x-proxy-id", "x-bluecoat-via", "proxy-connection":
+					delete(req.Out.Header, name)
+				default:
+					if strings.HasPrefix(key, "x-forwarded-") {
+						delete(req.Out.Header, name)
+					}
+				}
+			}
 			req.Out.Host = req.In.URL.Host
 			req.Out.URL.RawQuery = req.In.URL.RawQuery
 		},
@@ -105,6 +119,9 @@ func tunnel(ctx context.Context, w http.ResponseWriter, r *http.Request, dial di
 }
 
 func relay(ctx context.Context, client net.Conn, fromClient io.Reader, dst net.Conn) {
+	if flow, ok := dst.(interface{ AttachClient(net.Conn) }); ok {
+		flow.AttachClient(client)
+	}
 	closeBoth := func() { client.Close(); dst.Close() }
 	stop := context.AfterFunc(ctx, closeBoth)
 	defer stop()

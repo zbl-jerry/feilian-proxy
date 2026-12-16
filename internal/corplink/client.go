@@ -14,6 +14,7 @@ import (
 	"feilian-proxy/internal/api"
 	pb "feilian-proxy/internal/corplink/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -56,10 +57,19 @@ func authenticate(path, user string) grpc.UnaryClientInterceptor {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if status.Code(err) == codes.DeadlineExceeded {
+				return context.DeadlineExceeded
+			}
 			return fmt.Errorf("飞连 RPC %s 失败 (%v)", method, status.Code(err))
 		}
 		return nil
 	}
+}
+
+type serviceCode int32
+
+func (code serviceCode) Error() string {
+	return fmt.Sprintf("飞连服务返回错误码 %d", int32(code))
 }
 
 func check(code int32, err error) error {
@@ -72,12 +82,20 @@ func check(code int32, err error) error {
 	case 21021000:
 		return api.ErrLoginRequired
 	default:
-		return fmt.Errorf("飞连服务返回错误码 %d", code)
+		return serviceCode(code)
 	}
 }
 
 func (c *Client) Nodes(ctx context.Context) ([]api.Node, error) {
 	r, err := c.rpc.GetVpnList(ctx, &pb.EmptyRequest{})
+	// After SetCompanyInfo, 3.3.24 can report an expired session as 101
+	// or 403. An unrelated permission denial must still stop the login.
+	if err == nil && (r.GetCode() == 101 || r.GetCode() == 403) {
+		message := strings.ToLower(r.GetMessage())
+		if strings.Contains(message, "login status is invalid") || strings.Contains(message, "登录状态无效") {
+			return nil, api.ErrLoginRequired
+		}
+	}
 	if err := check(r.GetCode(), err); err != nil {
 		return nil, err
 	}

@@ -74,6 +74,7 @@ func run(ready bool) error {
 		return err
 	}
 	defer admin.Close()
+	log.Printf("[agent] 管理与代理服务已启动，版本 %s", api.Version)
 	srv := http.Server{Handler: agent.Handler(controller, string(token)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 	done := make(chan struct{})
 	go func() { defer close(done); controller.Supervise(ctx, filepath.Join(dir, "corplink-service")) }()

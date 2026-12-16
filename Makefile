@@ -35,10 +35,19 @@ cli:
 	mkdir -p dist
 	GOOS=darwin GOARCH=arm64 go build $(GOFLAGS) -o dist/feilianctl ./cmd/feilianctl
 
-app: agent
+build/AppIcon.icns: packaging/AppIcon.png
+	@set -eu; dir=build/AppIcon.iconset; mkdir -p "$$dir"; \
+	for size in 16 32 128 256 512; do \
+		sips -z $$size $$size "$<" --out "$$dir/icon_$${size}x$$size.png" >/dev/null; \
+		double=$$((size * 2)); \
+		sips -z $$double $$double "$<" --out "$$dir/icon_$${size}x$${size}@2x.png" >/dev/null; \
+	done
+	iconutil -c icns build/AppIcon.iconset -o "$@"
+
+app: agent build/AppIcon.icns
 	mkdir -p "$(CONTENTS)/MacOS" "$(CONTENTS)/Resources"
 	cp packaging/Info.plist "$(CONTENTS)/"
-	cp docker/Dockerfile build/feilian-agent "$(CONTENTS)/Resources/"
+	cp docker/Dockerfile build/feilian-agent build/AppIcon.icns "$(CONTENTS)/Resources/"
 	cp internal/corplink/LICENSE "$(CONTENTS)/Resources/Corplink-headless-LICENSE"
 	GOOS=darwin GOARCH=arm64 go build $(GOFLAGS) -o "$(CONTENTS)/MacOS/feilian-proxy" ./cmd/desktop
 	plutil -lint "$(CONTENTS)/Info.plist"
@@ -48,6 +57,11 @@ app: agent
 smoke: app
 	"$(CONTENTS)/MacOS/feilian-proxy" --smoke
 
-dmg: app cli
-	hdiutil create -ov -format UDZO -volname "Feilian Proxy" -srcfolder "$(APP)" -srcfolder dist/feilianctl -srcfolder README.md -srcfolder DESIGN.md "$(DMG)"
-	hdiutil verify "$(DMG)"
+dmg: app
+	@set -eu; \
+	stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
+	ditto "$(APP)" "$$stage/Feilian Proxy.app"; \
+	ln -s /Applications "$$stage/Applications"; \
+	hdiutil create -ov -format UDZO -volname "将 Feilian Proxy 拖入应用程序" -srcfolder "$$stage" "$(DMG)"
+	sh packaging/test-dmg.sh "$(DMG)"
+	cd "$(dir $(DMG))" && shasum -a 256 "$(notdir $(DMG))" > SHA256SUMS

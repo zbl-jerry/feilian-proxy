@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
@@ -18,27 +19,30 @@ import (
 	"time"
 
 	"feilian-proxy/internal/api"
-	"github.com/egoist/mygo"
 )
 
-type memoryStore struct{ value []byte }
-
-func (m *memoryStore) Get(key string) ([]byte, error) {
-	if m.value == nil {
-		return nil, mygo.ErrSecretNotFound
+func tokenArchive(t *testing.T, token string, mode int64) string {
+	t.Helper()
+	var data strings.Builder
+	tw := tar.NewWriter(&data)
+	if err := tw.WriteHeader(&tar.Header{Name: "feilian-proxy.token", Size: int64(len(token)), Mode: mode}); err != nil {
+		t.Fatal(err)
 	}
-	return m.value, nil
+	if _, err := io.WriteString(tw, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return data.String()
 }
-func (m *memoryStore) Set(key string, b []byte) error {
-	m.value = b
-	return nil
-}
+
 func simulatedBackend(t *testing.T) *Backend {
 	m := newRuntime(t.TempDir())
 	m.run = func(context.Context, io.Reader, ...string) (string, error) {
 		return "", errors.New("No such container: feilian-proxy")
 	}
-	return &Backend{manager: m, secrets: &memoryStore{}, config: filepath.Join(t.TempDir(), "settings", "ports.json")}
+	return &Backend{manager: m, config: filepath.Join(t.TempDir(), "settings", "ports.json")}
 }
 func TestBackendSettings(t *testing.T) {
 	b := simulatedBackend(t)
@@ -56,14 +60,10 @@ func TestBackendSettings(t *testing.T) {
 	if p, err := b.settings(); err != nil || p.Ports != testPorts {
 		t.Fatal(p, err)
 	}
-	token, err := b.token(true)
-	if err != nil || len(token) != 64 {
-		t.Fatal("expected 32 byte hex token")
-	}
-	if again, err := b.token(false); err != nil || again != token {
-		t.Fatal("token changed")
-	}
-	b.manager.run = func(context.Context, io.Reader, ...string) (string, error) {
+	b.manager.run = func(_ context.Context, _ io.Reader, args ...string) (string, error) {
+		if args[0] != "container" {
+			t.Fatal("read token despite port conflict")
+		}
 		return oldID + " feilian-proxy running " + strings.ReplaceAll(portData, "9091", "12345"), nil
 	}
 	if s, err := b.Snapshot(t.Context()); err == nil || s.Container != "conflict" || b.client != nil {
@@ -72,17 +72,61 @@ func TestBackendSettings(t *testing.T) {
 	if b.Do(t.Context(), "ports", testPorts) == nil {
 		t.Fatal("changed ports after install")
 	}
-	if !strings.Contains(Clash(testPorts, "example.test"), "DOMAIN-SUFFIX,example.test,Feilian") || strings.Contains(Clash(testPorts, "x\n- MATCH,DIRECT"), "MATCH") {
-		t.Fatal("unsafe rule")
+}
+
+func TestClashDomain(t *testing.T) {
+	if config, err := Clash(testPorts, " example.test "); err != nil || !strings.Contains(config, "DOMAIN-SUFFIX,example.test,Feilian") {
+		t.Fatal(config, err)
+	}
+	if config, err := Clash(testPorts, " "); err != nil || !strings.Contains(config, "prepend-proxies") || strings.Contains(config, "prepend-rules") {
+		t.Fatal(config, err)
+	}
+	for _, input := range []string{"x\n- MATCH,DIRECT", "*.example.test", "https://example.test", "a..b", "-a.test", "a-.test", strings.Repeat("a", 64)} {
+		if config, err := Clash(testPorts, input); err == nil || config != "" {
+			t.Fatal(input, config, err)
+		}
+	}
+}
+
+func TestContainerTokenLifetime(t *testing.T) {
+	b := simulatedBackend(t)
+	if err := b.saveSettings(settings{Ports: testPorts}); err != nil {
+		t.Fatal(err)
+	}
+	id := oldID
+	reads := 0
+	b.manager.run = func(_ context.Context, in io.Reader, args ...string) (string, error) {
+		if args[0] == "container" {
+			return id + " feilian-proxy running " + portData, nil
+		}
+		if in != nil || !slices.Equal(args, []string{"cp", id + ":/run/feilian-proxy.token", "-"}) {
+			t.Fatal("expected read from verified container ID")
+		}
+		reads++
+		return tokenArchive(t, strings.Repeat("ab", 32), 0600), nil
+	}
+	for _, next := range []string{oldID, oldID, createdID} {
+		id = next
+		if _, c, err := b.inspect(t.Context()); err != nil || c == nil {
+			t.Fatal("failed to open managed container", err)
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("token reads = %d, expected once per container", reads)
+	}
+	entries, err := os.ReadDir(filepath.Dir(b.config))
+	if err != nil || len(entries) != 1 {
+		t.Fatal("unexpected host files")
+	}
+	if data, err := os.ReadFile(b.config); err != nil || strings.Contains(string(data), strings.Repeat("ab", 32)) {
+		t.Fatal("unexpected token in local settings")
 	}
 }
 
 func TestBackendAgent(t *testing.T) {
 	b := simulatedBackend(t)
-	token, err := b.token(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := strings.Repeat("ab", 32)
+	archive := tokenArchive(t, token, 0600)
 	var loggedIn atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+token {
@@ -125,7 +169,10 @@ func TestBackendAgent(t *testing.T) {
 	if err := b.saveSettings(settings{Ports: Ports{1081, 8081, port}}); err != nil {
 		t.Fatal(err)
 	}
-	b.manager.run = func(context.Context, io.Reader, ...string) (string, error) {
+	b.manager.run = func(_ context.Context, _ io.Reader, args ...string) (string, error) {
+		if args[0] == "cp" {
+			return archive, nil
+		}
 		return oldID + " feilian-proxy running " + strings.ReplaceAll(portData, "9091", strconv.Itoa(port)), nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -209,7 +256,6 @@ func TestLocalImageSettings(t *testing.T) {
 func TestExplicitImagePull(t *testing.T) {
 	ctx := t.Context()
 	b := simulatedBackend(t)
-	b.secrets = nil // A pull should not touch the management token.
 	const ref = "docker.io/example/feilian-proxy:3.3.24"
 	var calls int
 	var pullErr error
@@ -252,9 +298,6 @@ func TestConfiguredImageDeployment(t *testing.T) {
 			b := simulatedBackend(t)
 			op, ref := tc.op, tc.ref
 			if err := b.saveSettings(settings{Ports: testPorts, Image: ref}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := b.token(true); err != nil {
 				t.Fatal(err)
 			}
 			var calls []string

@@ -3,12 +3,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	_ "embed"
 	"flag"
-	"image"
-	"image/color"
-	"image/png"
 	"log"
 	"time"
 
@@ -29,6 +26,7 @@ type application struct {
 	company, domain          *ui.Signal[string]
 	page, mode, node, filter *ui.Signal[string]
 	busy                     *ui.Signal[bool]
+	vpnRefreshAfter          time.Time
 }
 
 func newApp(ctx context.Context) *application {
@@ -63,26 +61,43 @@ func (a *application) monitor() {
 		case <-a.refresh:
 		case <-tick.C:
 		}
+		started := time.Now()
 		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		snapshot, err := a.backend.Snapshot(ctx)
 		cancel()
 		if a.ctx.Err() != nil {
 			return
 		}
-		mygo.RunOnMain(func() {
-			a.update(snapshot)
-			if err != nil {
-				a.problem.Set(err.Error())
-			} else {
-				a.problem.Set("")
-			}
-		})
+		mygo.RunOnMain(func() { a.applySnapshot(started, snapshot, err) })
+	}
+}
+
+func (a *application) applySnapshot(started time.Time, d desktop.Snapshot, err error) {
+	// A snapshot already in flight when the command returned may still show
+	// the previous connection. Don't re-enable the old action from that data.
+	if !a.vpnRefreshAfter.IsZero() {
+		if started.Before(a.vpnRefreshAfter) {
+			return
+		}
+		a.vpnRefreshAfter = time.Time{}
+		a.busy.Set(false)
+		a.notice.Set("")
+	}
+	a.update(d)
+	if err != nil {
+		a.problem.Set(err.Error())
+	} else {
+		a.problem.Set("")
 	}
 }
 
 func (a *application) update(d desktop.Snapshot) {
-	if a.node.Peek() == "" && d.Status.Config.Node.Name != "" {
-		a.node.Set(d.Status.Config.Node.Name)
+	// A different organization can reuse the same numeric node IDs.
+	if d.Status.Login == "logged_out" || d.Status.Login == "starting" || d.Status.Login == "waiting" {
+		a.node.Set("")
+		a.mode.Set("split")
+	} else if d.Status.Login == "logged_in" && a.node.Peek() == "" && d.Status.Config.Node.Name != "" {
+		a.node.Set(nodeKey(d.Status.Config.Node))
 		if d.Status.Config.Node.Mode != "" {
 			a.mode.Set(d.Status.Config.Node.Mode)
 		}
@@ -103,9 +118,14 @@ func (a *application) do(action string, payload any) {
 		return
 	}
 	a.busy.Set(true)
-	if action == "pull" {
+	switch action {
+	case "pull":
 		a.notice.Set("正在拉取 Linux arm64 镜像…")
-	} else {
+	case "connect", "reconnect":
+		a.notice.Set("正在连接…")
+	case "disconnect":
+		a.notice.Set("正在断开…")
+	default:
 		a.notice.Set("正在处理…")
 	}
 	go func() {
@@ -120,6 +140,11 @@ func (a *application) do(action string, payload any) {
 			return
 		}
 		mygo.RunOnMain(func() {
+			defer a.request()
+			if err == nil && (action == "connect" || action == "reconnect" || action == "disconnect") {
+				a.vpnRefreshAfter = time.Now()
+				return
+			}
 			a.busy.Set(false)
 			if err != nil {
 				a.notice.Set(err.Error())
@@ -128,25 +153,15 @@ func (a *application) do(action string, payload any) {
 			} else {
 				a.notice.Set("")
 			}
-			a.request()
 		})
 	}()
 }
 
-func trayIcon() []byte {
-	img := image.NewAlpha(image.Rect(0, 0, 36, 36))
-	for y := range 36 {
-		for x := range 36 {
-			r := (x-17)*(x-17) + (y-17)*(y-17)
-			if r >= 178 && r <= 243 || x >= 12 && x < 16 && y >= 10 && y < 26 || y >= 10 && y < 14 && x >= 15 && x <= 24 || y >= 17 && y < 20 && x >= 15 && x <= 22 {
-				img.SetAlpha(x, y, color.Alpha{A: 255})
-			}
-		}
-	}
-	var out bytes.Buffer
-	png.Encode(&out, img)
-	return out.Bytes()
-}
+//go:embed assets/tray.png
+var trayIcon []byte
+
+//go:embed assets/sidebar.png
+var sidebarIcon []byte
 
 func (a *application) beforeQuit(event *mygo.QuitEvent) {
 	if !event.SessionEnding && a.busy.Peek() {
@@ -163,7 +178,7 @@ func (a *application) ready(cancel context.CancelFunc) {
 		{Label: "断开 VPN", Click: func(*mygo.MenuItem, *mygo.Window) { show(); a.do("disconnect", nil) }},
 		mygo.Separator(), {Label: "退出 · 保留容器运行", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
-	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon(), IconIsTemplate: true, Menu: menu})
+	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon, IconIsTemplate: true, Menu: menu})
 	if err != nil {
 		log.Fatal(err)
 	}

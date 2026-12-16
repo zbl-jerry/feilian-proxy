@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// Exercise the real install/upgrade path with private test names, memory
-// credentials and an isolated network. Do not reuse any desktop resources.
+// Exercise the real install/upgrade path with private test names and an
+// isolated network. Do not reuse any desktop resources.
 func TestLocalImageOrbStack(t *testing.T) {
 	ref := os.Getenv("FEILIAN_TEST_IMAGE")
 	if ref == "" {
@@ -116,6 +116,10 @@ func TestLocalImageOrbStack(t *testing.T) {
 		if err != nil || snap.Container != "running" || snap.Status.Service != "running" || snap.Image != ref {
 			t.Fatalf("%s container=%s service=%s err=%v", action, snap.Container, snap.Status.Service, err)
 		}
+		reopened := &Backend{manager: b.manager, config: b.config}
+		if fresh, err := reopened.Snapshot(ctx); err != nil || fresh.Status.Service != "running" {
+			t.Fatalf("%s: could not reopen the running container: %v", action, err)
+		}
 		for _, port := range []int{p.HTTP, p.SOCKS} {
 			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
 			if err != nil {
@@ -123,7 +127,7 @@ func TestLocalImageOrbStack(t *testing.T) {
 			}
 			conn.Close()
 		}
-		t.Logf("%s: %s, agent %s, service %s, login %s, both proxy listeners reachable", action, snap.Container, snap.Status.Version, snap.Status.Service, snap.Status.Login)
+		t.Logf("%s: %s, agent %s, service %s, login %s, desktop reopened, both proxy listeners reachable", action, snap.Container, snap.Status.Version, snap.Status.Service, snap.Status.Login)
 	}
 	// Force a create error without requesting a real image from a registry.
 	ref = "invalid image reference"
