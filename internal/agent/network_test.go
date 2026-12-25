@@ -29,7 +29,7 @@ func TestDialFlowInvalidation(t *testing.T) {
 	upstream, peer := net.Pipe()
 	defer upstream.Close()
 	defer peer.Close()
-	conn, err := c.dialFlow(func() (net.Conn, error) {
+	conn, err := c.dialFlow(func(string) (net.Conn, error) {
 		// The VPN has switched and is ready again by the time dial returns.
 		c.flows.closeAll()
 		return upstream, nil
@@ -42,7 +42,7 @@ func TestDialFlowInvalidation(t *testing.T) {
 		t.Fatal("stale dial was registered")
 	}
 	c.stopping = 1
-	if _, err := c.dialFlow(func() (net.Conn, error) {
+	if _, err := c.dialFlow(func(string) (net.Conn, error) {
 		t.Fatal("attempted dial while paused")
 		return nil, nil
 	}); err != errUnavailable {
@@ -57,7 +57,7 @@ func TestFlowStopClosesRelay(t *testing.T) {
 		client, user := net.Pipe()
 		defer remote.Close()
 		defer user.Close()
-		conn, err := c.dialFlow(func() (net.Conn, error) { return upstream, nil })
+		conn, err := c.dialFlow(func(string) (net.Conn, error) { return upstream, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func TestFlowStatsAcrossSessionStop(t *testing.T) {
 	upstream, remote := net.Pipe()
 	defer remote.Close()
 	remote.SetDeadline(time.Now().Add(time.Second))
-	conn, err := c.dialFlow(func() (net.Conn, error) { return upstream, nil })
+	conn, err := c.dialFlow(func(string) (net.Conn, error) { return upstream, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

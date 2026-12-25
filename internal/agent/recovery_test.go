@@ -23,7 +23,7 @@ func TestDisconnectSurvivesSaveFailure(t *testing.T) {
 			}
 			conn, peer := net.Pipe()
 			defer peer.Close()
-			if _, err := c.dialFlow(func() (net.Conn, error) { return conn, nil }); err != nil {
+			if _, err := c.dialFlow(func(string) (net.Conn, error) { return conn, nil }); err != nil {
 				t.Fatal(err)
 			}
 			c.file = filepath.Join(t.TempDir(), "missing", "config.json")
@@ -141,7 +141,7 @@ func TestWatchdogRetriesWithoutForwarding(t *testing.T) {
 			if !ctl.Snapshot().DesiredConnected {
 				t.Fatal("lost recovery intent")
 			}
-			if _, err := ctl.dialFlow(func() (net.Conn, error) { t.Fatal("allowed forwarding during failed recovery"); return nil, nil }); !errors.Is(err, errUnavailable) {
+			if _, err := ctl.dialFlow(func(string) (net.Conn, error) { t.Fatal("allowed forwarding during failed recovery"); return nil, nil }); !errors.Is(err, errUnavailable) {
 				t.Fatal(err)
 			}
 		}

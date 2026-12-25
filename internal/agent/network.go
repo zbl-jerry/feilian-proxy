@@ -17,11 +17,13 @@ var errUnavailable = errors.New("VPN 隧道不可用")
 
 // Keep DNS inside the VPN service. A stopped resolver must not fall back to
 // another nameserver and disclose internal hostnames.
+var tunnelResolver = &net.Resolver{PreferGo: true, StrictErrors: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:53")
+}}
+
 var tunnelDialer = net.Dialer{
-	Timeout: 10 * time.Second,
-	Resolver: &net.Resolver{PreferGo: true, StrictErrors: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:53")
-	}},
+	Timeout:  10 * time.Second,
+	Resolver: tunnelResolver,
 	Control: func(_, address string, c syscall.RawConn) error {
 		a, err := netip.ParseAddrPort(address)
 		if err != nil || !a.Addr().Unmap().IsGlobalUnicast() {
@@ -29,6 +31,75 @@ var tunnelDialer = net.Dialer{
 		}
 		return bindTunnel(c)
 	},
+}
+
+var directDialer = net.Dialer{Timeout: 10 * time.Second, Resolver: tunnelResolver}
+
+// dialTarget chooses the outbound path for a proxy connection. Full mode sends
+// everything through utun. Split mode follows the kernel routing table: only
+// destinations routed to utun are tunnel-bound; other public destinations use
+// the container's normal network, so a globally-configured proxy keeps working
+// for the public internet. Destinations that cannot be classified stay on the
+// tunnel, and tunnel-routed connections never fall back to direct.
+func dialTarget(ctx context.Context, mode, network, addr string) (net.Conn, error) {
+	if mode != "split" {
+		return tunnelDialer.DialContext(ctx, network, addr)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ips = []netip.Addr{ip.Unmap()}
+	} else {
+		lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ips, err = tunnelResolver.LookupNetIP(lctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tunnel, direct := splitTargets(ips)
+	if len(tunnel) > 0 {
+		return dialAddrs(ctx, network, port, tunnel, &tunnelDialer)
+	}
+	if len(direct) > 0 {
+		return dialAddrs(ctx, network, port, direct, &directDialer)
+	}
+	return nil, errUnavailable
+}
+
+func splitTargets(ips []netip.Addr) (tunnel, direct []netip.Addr) {
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() {
+			continue
+		}
+		dev, err := lookupRoute(ip)
+		if err != nil || dev == "utun" {
+			// Unknown routes fail closed through the tunnel.
+			tunnel = append(tunnel, ip)
+		} else {
+			direct = append(direct, ip)
+		}
+	}
+	return tunnel, direct
+}
+
+func dialAddrs(ctx context.Context, network, port string, ips []netip.Addr, d *net.Dialer) (net.Conn, error) {
+	var err error
+	for _, ip := range ips {
+		var conn net.Conn
+		conn, err = d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+	}
+	if err == nil {
+		err = errUnavailable
+	}
+	return nil, err
 }
 
 func probe(ctx context.Context, target string) error {
@@ -147,24 +218,25 @@ func (c *Controller) readyLocked() bool {
 	return c.stopping == 0 && !s.Recovering && s.DesiredConnected && s.VPN.Status == "connected" && s.Service == "running" && s.Login == "logged_in"
 }
 func (c *Controller) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	return c.dialFlow(func() (net.Conn, error) {
-		return tunnelDialer.DialContext(ctx, network, addr)
+	return c.dialFlow(func(mode string) (net.Conn, error) {
+		return dialTarget(ctx, mode, network, addr)
 	})
 }
 
-func (c *Controller) dialFlow(dial func() (net.Conn, error)) (net.Conn, error) {
+func (c *Controller) dialFlow(dial func(mode string) (net.Conn, error)) (net.Conn, error) {
 	fs := &c.flows
 	c.mu.Lock()
 	if !c.readyLocked() {
 		c.mu.Unlock()
 		return nil, errUnavailable
 	}
+	mode := c.state.VPN.Mode
 	fs.mu.Lock()
 	generation := fs.generation
 	fs.mu.Unlock()
 	c.mu.Unlock()
 
-	conn, err := dial()
+	conn, err := dial(mode)
 	if err != nil {
 		return nil, err
 	}
